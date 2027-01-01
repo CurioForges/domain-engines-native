@@ -93,3 +93,13 @@ uv pip install --python .work\cuda-venv\Scripts\python.exe --no-build-isolation 
 ```
 
 上游依赖以独立 wheel 或系统工具交付。仓库从 README 基线开始，只跟踪本地适配、调度、测试及说明。[llama-cpp-python](https://github.com/abetlen/llama-cpp-python) · [pywhispercpp](https://github.com/absadiki/pywhispercpp) · [IREE Python bindings](https://iree.dev/reference/bindings/python/)
+
+## 后续三个模块施工
+
+原生底座已验收（PR #2）。依照业主确认的边界逐项推进：
+
+1. [模块一：原生推理后端适配与统一对内契约](https://github.com/CurioForges/domain-engines-native/issues/3)
+2. [模块二：模型资产、动态资源调度及生命周期](https://github.com/CurioForges/domain-engines-native/issues/4)
+3. [模块三：七个处理器公开契约与原生内核接入](https://github.com/CurioForges/domain-engines-native/issues/5)
+
+后端提供原生调用和资源事实；模型资产与调度消费这些事实、决定资源配置和生命周期；处理器按公开契约使用模型资产。各模块不重复维护其他模块或内核权威状态，按实际验收逐项交付。
