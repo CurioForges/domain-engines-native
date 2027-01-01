@@ -16,7 +16,7 @@
 | 视频 | `video-ordinary-single` | `video-ordinary-stream` | `video-session-single` | `video-session-stream` |
 | 全模态向量 | `multimodal-vector-ordinary-single` | `multimodal-vector-ordinary-stream` | `multimodal-vector-session-single` | `multimodal-vector-session-stream` |
 | 全模态语言 | `multimodal-language-ordinary-single` | `multimodal-language-ordinary-stream` | `multimodal-language-session-single` | `multimodal-language-session-stream` |
-| 通用推理 | `{capability,input}`，资产为能力声明业务输入 schema。 | `{capability,result}`，业务结果由该资产能力 schema 解释。 | `{capability,chunk}` → `{capability,result}`，仅有真正业务增量的资产声明 chunk schema。 |
+| 通用推理 | `inference-ordinary-single` | `inference-ordinary-stream` | `inference-session-single` | `inference-session-stream` |
 | 排队取消 | `cancel-queued` | — | — | — |
 
 **内核确定的字段。** 每项用官方生成的 Rust 绑定调用 `atelier_handler`，声明 `name`、`purpose`、`version`、`messages`，每条消息有 `params_schema`、`data_schema`、`result_schema` 和对应 `example`。两项模式字段独立。流式另有 `chunk_schema` 及 `example.chunk`。约束为 JSON Schema 2020-12、单 schema 16 KiB、最多 32 层和 512 个展开节点，单代批次最多 128 个 handler 和 1 MiB，handler 名无点号。 [官方 C ABI](https://github.com/CurioForges/Kernel/blob/e9847f068da75fed5a5fe009d73202c75ea8a3ad/docs/versions/v0.1.1/source/protocol/CLIENT_ABI.md) · [注册契约与约束](https://github.com/CurioForges/Kernel/blob/e9847f068da75fed5a5fe009d73202c75ea8a3ad/docs/versions/v0.1.1/source/protocol/SDK_CONTRACT.md#business-handler-contracts)
