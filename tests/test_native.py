@@ -34,7 +34,7 @@ class NativeTests(unittest.TestCase):
             Asset("b", "llama", alternate, {TEXT: "completion"}, LLAMA_OPTIONS),
             Asset("vector", "llama", model, {VECTOR: "embedding"}, {**LLAMA_OPTIONS, "embedding": True}),
         ])
-        self.assertTrue(engine.devices("a"))
+        self.assertTrue(engine.devices("a").devices)
         request = Request("a", TEXT.action, "Once upon a time", {"max_tokens": 4, "temperature": 0.0})
         progress = []
         result = engine.execute(TEXT.processor, request, progress=progress.append)
@@ -134,7 +134,7 @@ class NativeTests(unittest.TestCase):
                 Asset("gguf", "llama", ROOT / "stories260K.gguf", {INFER: "completion"}, LLAMA_OPTIONS),
             ])
             request = Request("vm", INFER.action, (np.array([1.0, 2.0], dtype=np.float32),))
-            self.assertTrue(engine.devices("vm")["local-task"])
+            self.assertIn("local-task", {device.identifier for device in engine.devices("vm").devices})
             with engine.open_session("vm") as session:
                 with self.assertRaises(Unsupported):
                     engine.execute(
@@ -163,7 +163,7 @@ class NativeTests(unittest.TestCase):
           }
         """
         backend = IreeBackend()
-        devices = backend.devices()["cuda"]
+        devices = [device for device in backend.devices().devices if device.driver == "cuda"]
         self.assertGreaterEqual(len(devices), 2)
         with TemporaryDirectory(dir=ROOT) as folder:
             module = Path(folder) / "cuda.vmfb"
@@ -171,11 +171,11 @@ class NativeTests(unittest.TestCase):
                 mlir, target_backends=["cuda"], extra_args=["--iree-cuda-target=sm_89"]
             ))
             engine = Engine({"iree": backend}, [
-                Asset(device["path"], "iree", module, {INFER: "probe"}, {"device": f"cuda://{device['path']}"})
+                Asset(device.identifier, "iree", module, {INFER: "probe"}, {"device": device.identifier})
                 for device in devices
             ])
             args = (np.ones(128, dtype=np.float32), np.ones(128, dtype=np.float32))
             for device in devices:
-                with self.subTest(device=device["path"]):
-                    result = engine.execute(INFER.processor, Request(device["path"], INFER.action, args))
+                with self.subTest(device=device.identifier):
+                    result = engine.execute(INFER.processor, Request(device.identifier, INFER.action, args))
                     self.assertEqual(result.to_host().shape, (128,))

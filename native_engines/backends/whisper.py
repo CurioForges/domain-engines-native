@@ -7,63 +7,85 @@ import _pywhispercpp as native
 import numpy as np
 from pywhispercpp.model import Segment
 
-from ..processors import Operation, Processor, ResultMode, media_path
-from .contract import Asset, Control, Description, Progress, Unit
+from .contract import (
+    Cancellation, Capability, Control, Description, Device, DeviceInventory, DeviceKind,
+    LoadMethod, ModelSource, NativeParameter, Progress, Resources, ResultMode, Unit,
+    Unsupported, check_parameters,
+)
 
 
-_PARAMETERS = {
-    "language": "str", "translate": "bool", "n_threads": "int",
-    "initial_prompt": "str", "temperature": "float",
-    "no_context": "bool", "offset_ms": "int", "duration_ms": "int",
+_OPTIONS = {
+    "language": "str", "translate": "bool", "n_threads": "int", "initial_prompt": "str | None",
+    "temperature": "float", "no_context": "bool", "offset_ms": "int", "duration_ms": "int",
+}
+_DEFAULTS = native.whisper_full_default_params(native.whisper_sampling_strategy(0))
+_LOAD_PARAMETERS = {
+    "flash_attn": NativeParameter("bool", "False"),
+    "params_sampling_strategy": NativeParameter("whisper_sampling_strategy", "0", "0 is greedy, 1 is beam search."),
 }
 _TRANSCRIBE = Unit(
-    input="C4 FileObject or native float32 mono PCM at 16 kHz",
-    output="pywhispercpp Segment list or ordered Segment increments",
-    operations=frozenset({
-        Operation(Processor.AUDIO, "understand"),
-        Operation(Processor.INFERENCE, "infer"),
-    }),
-    parameters=_PARAMETERS,
+    input="File path, C4 FileObject, or native float32 mono PCM at 16 kHz",
+    output="pywhispercpp Segment list, or ordered Segment increments with a final segment count",
+    capability=Capability.SPEECH_TRANSCRIPTION,
+    parameters={
+        name: NativeParameter(
+            kind, "True" if name == "no_context" else repr(getattr(_DEFAULTS, name)),
+            "Available languages and translation depend on the model." if name in ("language", "translate") else "",
+        )
+        for name, kind in _OPTIONS.items()
+    },
     result_modes=frozenset(ResultMode),
-    progress="whisper.cpp percent",
-    stop="native decode abort callback after media decoding",
+    progress={mode: ("percent",) for mode in ResultMode},
+    cancellation=Cancellation.NATIVE_CALLBACK,
+    cancellation_note="whisper.cpp aborts decoding. FFmpeg input conversion returns before the abort checkpoint.",
 )
 
 
 class WhisperBackend:
-    def describe(self, asset: Asset) -> Description:
+    def describe(self, source: ModelSource) -> Description:
         return Description(
             {"transcribe": _TRANSCRIBE},
-            {"flash_attn": "bool", "params_sampling_strategy": "whisper_sampling_strategy"},
-            ("CPU",),
+            _LOAD_PARAMETERS,
+            Resources("whisper.cpp GGML", frozenset({LoadMethod.NATIVE_FILE}), "whisper_free releases the CPU context and weights."),
         )
 
-    def devices(self) -> str:
-        return native.whisper_print_system_info()
+    def devices(self) -> DeviceInventory:
+        return DeviceInventory((Device("CPU", "CPU", DeviceKind.CPU, "whisper.cpp",
+                                       native_details=native.whisper_print_system_info()),))
 
-    def load(self, asset: Asset, control: Control):
+    def load(self, source: ModelSource, control: Control):
+        control.check()
+        check_parameters(source.parameters, _LOAD_PARAMETERS)
+        units = source.select_units(("transcribe",))
         context_params = native.whisper_context_default_params()
         context_params.use_gpu = False
-        context_params.flash_attn = asset.load_params.get("flash_attn", False)
+        context_params.flash_attn = source.parameters.get("flash_attn", False)
         strategy = native.whisper_sampling_strategy(
-            asset.load_params.get("params_sampling_strategy", 0)
+            source.parameters.get("params_sampling_strategy", 0)
         )
-        context = native.whisper_init_from_file_with_params(str(asset.path), context_params)
-        return _WhisperLoaded(context, strategy)
+        if strategy not in native.whisper_sampling_strategy.__members__.values():
+            raise Unsupported(f"Unknown whisper.cpp sampling strategy: {strategy}")
+        context = native.whisper_init_from_file_with_params(str(source.path), context_params)
+        return control.finish_loading(_WhisperLoaded(context, strategy, units))
 
 
 class _WhisperLoaded:
-    def __init__(self, context, strategy):
+    def __init__(self, context, strategy, units):
         self.context = context
         self.strategy = strategy
+        self.units = units
 
     def execute(self, unit, inputs, params, control):
+        if unit not in self.units:
+            raise Unsupported(f"whisper.cpp resource does not provide {unit}")
+        control.check()
         if isinstance(inputs, np.ndarray):
             if inputs.ndim != 1:
                 raise ValueError("whisper.cpp requires mono PCM")
             audio = np.ascontiguousarray(inputs, dtype=np.float32)
         else:
-            audio = _decode_audio(media_path(inputs))
+            path = Path(inputs if isinstance(inputs, (str, Path)) else inputs["access_path"])
+            audio = _decode_audio(path)
         control.check()
         options = native.whisper_full_default_params(self.strategy)
         options.print_progress = control.progress is not None

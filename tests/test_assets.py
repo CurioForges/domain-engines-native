@@ -4,7 +4,7 @@ from pathlib import Path
 from threading import Event
 
 from native_engines import Asset, Cancelled, Engine, Operation, Processor, Request, ResultMode, Unsupported
-from native_engines.backends.contract import Description, Unit
+from native_engines.backends.contract import Capability, Description, NativeParameter, Resources, Unit
 
 
 OP = Operation(Processor.INFERENCE, "infer")
@@ -19,8 +19,11 @@ class ObservedBackend:
 
     def describe(self, asset):
         return Description(
-            {"native": Unit("input", "output", frozenset({OP}), {"knob": "object"}, frozenset(ResultMode))},
-            {},
+            {"native": Unit(
+                "input", "output", Capability.NATIVE_FUNCTION, {"knob": NativeParameter("object")},
+                frozenset(ResultMode),
+            )},
+            {}, Resources("fixture", frozenset(), "Recording release"),
         )
 
     def load(self, asset, control):

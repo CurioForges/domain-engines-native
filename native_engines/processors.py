@@ -2,8 +2,9 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
 from typing import Mapping, TypedDict
+
+from .backends.contract import Capability, ResultMode
 
 
 class Processor(StrEnum):
@@ -14,11 +15,6 @@ class Processor(StrEnum):
     MULTIMODAL_VECTOR = "multimodal_vector"
     MULTIMODAL_LANGUAGE = "multimodal_language"
     INFERENCE = "inference"
-
-
-class ResultMode(StrEnum):
-    SINGLE = "single"
-    STREAM = "stream"
 
 
 class FileObject(TypedDict):
@@ -59,7 +55,16 @@ OPERATIONS = tuple(
     for action in actions
 )
 
+# Existing standard bindings. Any native capability can use the generic entry point.
+_STANDARD_CAPABILITIES = {
+    Operation(Processor.TEXT, "generate"): Capability.TEXT_COMPLETION,
+    Operation(Processor.TEXT, "understand"): Capability.TEXT_COMPLETION,
+    Operation(Processor.AUDIO, "understand"): Capability.SPEECH_TRANSCRIPTION,
+    Operation(Processor.MULTIMODAL_VECTOR, "embed"): Capability.TEXT_EMBEDDING,
+}
 
-def media_path(file_object: FileObject) -> Path:
-    """Use the access path supplied by C4. The caller retains the file metadata."""
-    return Path(file_object["access_path"])
+
+def supports_native_capability(operation: Operation, capability: Capability) -> bool:
+    return operation in OPERATIONS and (
+        operation.processor == Processor.INFERENCE or _STANDARD_CAPABILITIES.get(operation) == capability
+    )

@@ -18,10 +18,26 @@
 
 - 处理器集合在 `processors.py` 中定义。C4 文件对象保留 `owner`、`virtual_path`、`access_path` 和元数据。whisper.cpp 适配层将 `access_path` 交给 FFmpeg。媒体输出的 C4 发布随具体媒体生成资产和内核接入验证。
 - 资产调度在 `assets.py` 中绑定能力、加载并持有资源。普通调用结束即释放。会话用 `open_session` 持有模型资源，同一会话内串行使用原生计算上下文。调用方关闭或失效时调用 `Session.close()`，活动调用收到停止信号，原生调用退出后释放资源。
-- `backends/contract.py` 提供内部适配契约。将实现 `describe`、`devices` 和 `load` 的后端注册到 `Engine`，由后端持有 `execute` 和 `close` 的原生句柄。IREE 参数档案在 VM 模块实例化前装载，按指定 HAL 设备执行。llama.cpp 使用上游参数选择 GGUF、KV 精度、GPU offload 和分片，由其释放模型、上下文及其设备权重。whisper.cpp 使用 CPU 绑定。
+- `backends/contract.py` 提供内部适配契约。`Engine` 将资产的路径、已选参数及原生单元交给后端，持有后端返回的 `execute` / `close` 句柄。
 - 单次调用返回一次结果。流式调用通过同步消费回调交付有序增量，回调退出后继续执行，回调失败即终止本次交付。llama.cpp 在采样点检查停止。whisper.cpp 执行原生解码中止回调并报告原生进度。IREE 的同步调用在返回后响应停止。设备枚举通过 `Engine.devices(model)` 按需触发。当前换卡或改变精度需要以对应资产重新装载。
 
 已核对 Kernel #55 及当前 C ABI。将来由 Kernel 的 `interaction_mode` 和 `result_mode` 注册声明选择模式，由 `session_id` 对应引擎资源持有边界。消息取消映射到调用的取消信号，会话销毁映射到资源租约关闭，流式增量映射到 `atelier_emit`，返回值对应一次终态。C4 的内核侧发布与回执按其自身契约处理。[Kernel #55](https://github.com/CurioForges/Kernel/issues/55) · [C ABI](https://github.com/CurioForges/Kernel/blob/master/docs/current/protocol/CLIENT_ABI.md#requests-and-delivery) · [C4 原生文件访问](https://github.com/CurioForges/Kernel/blob/master/docs/current/capabilities/native-c4.md)
+
+## 原生后端对内契约
+
+`Backend` 接收 `ModelSource`，即模型文件路径、已选原生装载参数和可选的原生单元名称。调用方可以直接消费此契约。
+
+1. `describe(source)` 提供原生单元、输入输出、参数类型和默认值、交付方式、进度事件、取消粒度及资源装载和释放描述。IREE 从实际 VMFB 导出读取单元和原生 ABI 反射。其他单元描述适配器可传递的参数，具体模型支持的输入、语言和计算精度由其原生运行时决定。
+2. `devices()` 返回 `DeviceInventory`。同一结构包含设备类型、驱动、原生标识和可查询的内存信息，拿不到的字节数为 `None`。IREE 的标识是设备 URI，GGML 的索引是枚举序号。驱动初始化失败记录在 `unavailable_drivers`。
+3. 调用方使用所选单元的 `check_call(params, mode)` 检查调用参数和交付方式，再使用 `load(source, control)` 获得所选装载配置的原生句柄。后端处理装载参数校验，按 `execute(unit, inputs, params, control)` 原样交付各自格式的结果，调用方在使用结束时调用 `close()`。原生失败及消费者失败会传播给调用方。
+
+| 后端 | 装载与释放 | 进度和取消 |
+| --- | --- | --- |
+| llama.cpp | GGUF 文件、可用时内存映射；支持时按参数 offload、分片及选择 KV 精度。关闭模型和计算上下文后释放对应缓冲区。 | 补全提供采样检查点、单次最终 token 数或流式分块数，采样点响应取消。向量单元在返回后响应取消。 |
+| whisper.cpp | CPU 装载 whisper.cpp 的 GGML 模型；`whisper_free` 释放权重和上下文。文件输入通过 FFmpeg 转为 PCM。 | 转录上报原生百分比，通过原生回调中止解码。同步 FFmpeg 转换结束后才能检查取消。 |
+| IREE | VMFB 内存映射、可选外部参数档案、显式 HAL 设备；关闭句柄释放 VM 上下文，调用者仍持有的原生数组可继续持有自身缓冲区。 | 单次调用，返回后响应取消。装载跨原生阶段检查取消，其余装载在原生调用返回后检查。当前三个适配器均未发布装载进度事件。 |
+
+装载方式描述对应后端能执行的原生操作。选卡、参数配置和持有时机由调用方决定。设备枚举是即时查询，关闭释放本句柄拥有的资源，运行时自身可保有驱动状态。[工单 #3](https://github.com/CurioForges/domain-engines-native/issues/3)
 
 ## Windows 本地运行
 

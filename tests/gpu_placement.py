@@ -5,6 +5,7 @@ from pathlib import Path
 import llama_cpp as llama
 
 from native_engines import Asset, Engine, Operation, Processor, Request
+from native_engines.backends.contract import DeviceKind, LoadMethod
 from native_engines.backends.llama import LlamaBackend
 
 
@@ -23,7 +24,13 @@ def main():
             "type_v": llama.GGML_TYPE_F32,
         }),
     ])
-    print("Before loading:", engine.devices("split"), flush=True)
+    _, description = engine.describe("split")
+    assert LoadMethod.MULTI_DEVICE_SPLIT in description.resources.loading
+    inventory = engine.devices("split")
+    cuda = [device for device in inventory.devices if device.kind == DeviceKind.GPU and device.driver == "CUDA"]
+    assert len(cuda) == 2
+    assert all(device.total_bytes > 0 and device.free_bytes <= device.total_bytes for device in cuda)
+    print("Before loading:", inventory, flush=True)
     with engine.open_session("split") as session:
         print("Two-GPU lease:", engine.devices("split"), flush=True)
         result = engine.execute(

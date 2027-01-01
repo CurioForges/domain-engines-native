@@ -1,26 +1,33 @@
 """Asset bindings, message-scoped loads and session-owned native resources."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from threading import Event, Lock
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
-from .backends.contract import Asset, Backend, Control, Description, Loaded, Progress, Unsupported
-from .processors import OPERATIONS, Operation, Processor, Request, ResultMode
+from .backends.contract import (
+    Backend, Control, Description, DeviceInventory, Loaded, ModelSource, Progress, Unsupported,
+)
+from .processors import Operation, Processor, Request, ResultMode, supports_native_capability
+
+
+@dataclass(frozen=True)
+class Asset:
+    model: str
+    backend: str
+    path: Path
+    bindings: Mapping[Operation, str]
+    load_params: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class _BoundAsset:
     definition: Asset
     backend: Backend
+    source: ModelSource
     description: Description
-
-
-def _check_parameters(params: Mapping, allowed: Mapping) -> None:
-    unknown = params.keys() - allowed.keys()
-    if unknown:
-        raise Unsupported(f"Unsupported parameters: {', '.join(sorted(unknown))}")
 
 
 class Session:
@@ -82,28 +89,28 @@ class Engine:
                 bindings=MappingProxyType(dict(asset.bindings)),
                 load_params=MappingProxyType(dict(asset.load_params)),
             )
-            description = backend.describe(asset)
-            _check_parameters(asset.load_params, description.load_parameters)
+            source = ModelSource(asset.path, asset.load_params, tuple(dict.fromkeys(asset.bindings.values())))
+            description = backend.describe(source)
             for operation, unit in asset.bindings.items():
-                capability = description.units.get(unit)
-                if operation not in OPERATIONS or capability is None or operation not in capability.operations:
+                native_unit = description.units.get(unit)
+                if native_unit is None or not supports_native_capability(operation, native_unit.capability):
                     raise Unsupported(f"{asset.model} cannot bind {operation} to {unit}")
-            self._assets[asset.model] = _BoundAsset(asset, backend, description)
+            self._assets[asset.model] = _BoundAsset(asset, backend, source, description)
 
     def describe(self, model: str) -> tuple[Asset, Description]:
         bound = self._assets[model]
         return bound.definition, bound.description
 
-    def devices(self, model: str) -> object:
+    def devices(self, model: str) -> DeviceInventory:
         return self._assets[model].backend.devices()
 
     def open_session(self, model: str, *, cancellation: Event | None = None) -> Session:
         asset = self._assets[model]
-        if not any(asset.description.units[unit].session for unit in asset.definition.bindings.values()):
+        if not any(asset.description.units[unit].reusable for unit in asset.definition.bindings.values()):
             raise Unsupported(f"{model} does not support session resources")
         invalidated = Event()
         control = Control(cancellation or Event(), invalidated)
-        loaded = self._load(asset, control)
+        loaded = asset.backend.load(asset.source, control)
         return Session(asset, loaded, invalidated)
 
     def execute(
@@ -123,32 +130,19 @@ class Engine:
         if unit is None:
             raise Unsupported(f"{request.model} does not support {processor}/{request.action}")
         capability = asset.description.units[unit]
-        if result_mode not in capability.result_modes:
-            raise Unsupported(f"{unit} does not support {result_mode} results")
+        capability.check_call(request.model_params, result_mode)
         if (result_mode == ResultMode.STREAM) != (emit is not None):
             raise ValueError("A result consumer is required exactly for streaming")
-        if session is not None and (not capability.session or session._asset is not asset):
+        if session is not None and (not capability.reusable or session._asset is not asset):
             raise Unsupported("The operation requires a session bound to this model asset")
-        _check_parameters(request.model_params, capability.parameters)
         control = Control(
             cancellation or Event(), session._invalidated if session else Event(), emit, progress
         )
         if session is not None:
             with session._use(control) as loaded:
                 return loaded.execute(unit, request.inputs, request.model_params, control)
-        loaded = self._load(asset, control)
+        loaded = asset.backend.load(asset.source, control)
         try:
-            result = loaded.execute(unit, request.inputs, request.model_params, control)
-            control.check()
-            return result
+            return loaded.execute(unit, request.inputs, request.model_params, control)
         finally:
             loaded.close()
-
-    @staticmethod
-    def _load(asset: _BoundAsset, control: Control) -> Loaded:
-        control.check()
-        loaded = asset.backend.load(asset.definition, control)
-        if control.stopped():
-            loaded.close()
-            control.check()
-        return loaded
