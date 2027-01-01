@@ -129,8 +129,9 @@ class NativeTests(unittest.TestCase):
             index = runtime.ParameterIndex()
             index.add_buffer("scale", np.array([5.0, 8.0], dtype=np.float32))
             index.create_archive_file(str(weights))
-            engine = Engine({"iree": IreeBackend()}, [
-                Asset("vm", "iree", module, {INFER: "depth_values"}, {"parameters": {"model": weights}})
+            engine = Engine({"iree": IreeBackend(), "llama": LlamaBackend()}, [
+                Asset("vm", "iree", module, {INFER: "depth_values"}, {"parameters": {"model": weights}}),
+                Asset("gguf", "llama", ROOT / "stories260K.gguf", {INFER: "completion"}, LLAMA_OPTIONS),
             ])
             request = Request("vm", INFER.action, (np.array([1.0, 2.0], dtype=np.float32),))
             self.assertTrue(engine.devices("vm")["local-task"])
@@ -146,6 +147,12 @@ class NativeTests(unittest.TestCase):
                     module.unlink()
             module.unlink()
             weights.unlink()
+            completion = engine.execute(
+                INFER.processor, Request("gguf", INFER.action, "Once upon", {
+                    "max_tokens": 2, "temperature": 0.0,
+                })
+            )
+            self.assertEqual(completion["usage"]["completion_tokens"], 2)
 
     @unittest.skipUnless(os.environ.get("NATIVE_ENGINE_TEST_CUDA"), "Requires two CUDA devices")
     def test_iree_asset_device_selection(self):
