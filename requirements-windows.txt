@@ -1,6 +1,0 @@
-# CPU llama.cpp wheel for Windows x86-64. For GPU placement use a compatible
-# upstream GPU build of the same binding in place of this wheel.
-llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.19/llama_cpp_python-0.3.19-cp312-cp312-win_amd64.whl
-pywhispercpp==1.5.3
-iree-base-runtime==3.12.0
-numpy==2.2.6
