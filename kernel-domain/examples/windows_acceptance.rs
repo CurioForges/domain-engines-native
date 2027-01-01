@@ -315,7 +315,7 @@ fn cancellation(scope: u64, id: &str) -> bool {
     reply["data"]["cancelled"].as_bool().unwrap()
 }
 
-fn cancel_waiting(scope: u64, session_id: &str) -> String {
+fn cancel_waiting(scope: u64, session_id: &str) -> (String, String) {
     record(|state| {
         state.receipts.clear();
         state.done = None;
@@ -358,15 +358,9 @@ fn cancel_waiting(scope: u64, session_id: &str) -> String {
         text(json!(FOLLOWUP)),
         None,
     ));
-    assert!(
-        reply["data"]["text"]
-            .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains("mango"),
-        "{reply}"
-    );
-    id
+    let answer = reply["data"]["text"].as_str().unwrap().to_owned();
+    assert!(answer.to_lowercase().contains("mango"), "{reply}");
+    (id, answer)
 }
 
 fn sessions(scope: u64) -> Value {
@@ -411,14 +405,14 @@ fn sessions(scope: u64) -> Value {
                 turn(scope, route, id, text(json!(" word".repeat(800))), None),
                 "context_capacity_exceeded",
             );
-            result["queued_cancelled"] = json!(cancel_waiting(scope, id));
+            let (cancelled, answer) = cancel_waiting(scope, id);
+            result["queued_cancelled"] = json!(cancelled);
+            result[secret] = json!({"session_id":id,"answer":answer});
+            close(scope, route, id);
+            continue;
         }
         let answer = ok(turn(scope, route, id, text(json!(FOLLOWUP)), consumer));
-        let answer = if stream {
-            assert_stream_text(&answer["data"])
-        } else {
-            answer["data"]["text"].as_str().unwrap().to_owned()
-        };
+        let answer = assert_stream_text(&answer["data"]);
         assert!(answer.to_lowercase().contains(secret), "{route}: {answer}");
         result[secret] = json!({"session_id":id,"answer":answer});
         close(scope, route, id);

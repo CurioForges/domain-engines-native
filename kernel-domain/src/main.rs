@@ -68,10 +68,7 @@ impl Deployment {
                 },
                 source: Source::File(qwen.gguf),
                 placement,
-                model: llama::ModelOptions {
-                    n_gpu_layers: (qwen.cuda_cards != 0).then_some(-1),
-                    ..Default::default()
-                },
+                model: llama::ModelOptions::default(),
                 context: llama::ContextOptions {
                     n_ctx: Some(512),
                     n_batch: Some(128),
