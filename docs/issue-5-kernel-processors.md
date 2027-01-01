@@ -2,7 +2,7 @@
 
 - 实现提交 `7f630319f30627695ed94b2eb975269ba2bbc44e`，基线合并提交 `a92faecc2a0121044592cd62d516f8049a091de4`。分支 `feat/issue-5-kernel-processors`。 [工单 #5](https://github.com/CurioForges/domain-engines-native/issues/5) · [草稿 PR #10](https://github.com/CurioForges/domain-engines-native/pull/10)
 - Kernel 使用官方 Windows x86_64 v0.1.1 归档，对应 `e9847f068da75fed5a5fe009d73202c75ea8a3ad`。归档 SHA-256 为 `b0ad9525c3bf3caae459f19c7028aab881d67501963fbba8d55169b841dfb127`，本地下载文件与发布记录一致。 [Kernel v0.1.1 制品](https://github.com/CurioForges/Kernel/releases/tag/v0.1.1)
-- **验收状态。** Windows 原生资源与实际模型回归通过，发布版 Kernel 独立进程及控制通道正常。WinFsp 在正式装配的 `launch` 阶段挂载失败，`engines` 未启动，真实 Kernel 端到端验收待完成。
+- **最终验收状态。** Windows 原生资源、实际模型回归与官方 Kernel v0.1.1 独立实例真实接入验收通过。已绑定能力经过原生调用，当前未绑定的媒体生成及其他模型明确不支持。06:34 初次环境挂载失败记录保留，06:47 在独立工作区恢复真实挂载。
 
 ## 实现
 
@@ -92,8 +92,27 @@ $verify = @{
 | 运行时生成的注册声明 | 以同一部署配置生成声明，在固定 Kernel 源码的注册编译器离线检查。29 个注册、101 组 schema/示例通过。最大 schema 1,954 字节，注册批次 94,483 字节。另用仅供编译的两个 schema 资产检查同名能力的本地引用、输入分支、结果和增量校验。未做 IPC 注册。|
 | 官方 Kernel 独立实例 | `control ping` 返回 `pong:true`。正式 `control attach … --domain-id engines` 返回 `spawn_failed`，`first_fault.stage=launch`，`pid:null`。`control handlers … --domain engines` 返回 `count:0`。实例随后关闭，日志保留在 `G:\Atelier\tmp\ak5-win\kernel.stdout.log` 和 `kernel.stderr.log`。|
 
-### WinFsp 阻塞与未执行项
+### 初次 WinFsp 阻塞与当时未执行项（历史记录）
 
 WinFsp 2.2 已安装，`WinFsp.Launcher` 正在运行。本机发布版 v0.1.1 的 `--init` 和实际 `control attach` 在 G 盘挂载均返回 HRESULT `0xD0000120`（I/O 请求已取消）。显式与默认挂载目录均复现，经 WSL 启动同一个 Windows EXE 也复现。C 盘专用临时目录返回 Windows 错误 5。现有官方 v0.1.0 的 `--init` 对照同样返回 `0xD0000120`。故障落在宿主 WinFsp 挂载和 Kernel 启动前置阶段，具体系统原因尚未查明。
 
 真实 Kernel 的 29 项活动注册、目录代际切换、四种组合、调度映射、会话事件回收、取消终态与背压、官方 Logger 上报、正式 C4 输入和公开错误终态均待跑通。正式 C4 媒体输出待实际生成资产绑定。CPU、CUDA 原生回归中的语音输入使用本地 fixture。ABI 文档说明 handler callbacks 可独立调度，现行 FIFO 从域收到并入队的顺序开始。待现场验证原生客户端的单次会话取消与 handler 入队竞态。模型算法和性能未重复验收。
+
+## 2027-01-02 06:52 独立交付复核及真实 Kernel 验收
+
+后续修正提交 `597417ba6f882260aad531f15eb54be6e1636529`，同一正式 PR。没有修改 Kernel、生产实例或 WinFsp 配置。相同 WinFsp 环境：独立 memfs 挂载通过；现役旧内核原路径执行 `--init` 通过，但其字节完全相同的副本放在 G:\Atelier 子目录失败。GitHub、Gitea v0.1.1 在该目录的同一挂载错误可复现。实际官方 GitHub v0.1.1 归档展开至独立 G:\Development\Engine5-Native-Acceptance-9829abc9 后 `--init` 通过、两真实域成功挂载。故障与工作目录所在路径环境相关；具体系统 ACL/WinFsp 原因未证实，不将其归咎于 v0.1.1 源码，也没有修改权限。
+
+原生接入首轮真实注册已返回 29。首次真实请求明确发现部署配置 `n_gpu_layers=-1` 与既有 #3 后端 `load_selected` 的 GPU 参数契约冲突；改为与已通过双 CUDA 原生回归一致的默认 `ModelOptions`，由既有后端和设备计划决定实际 offload，无底座改动。第二轮实际单次会话在排队取消后第一次续调已返回 mango，但夹具重复发送相同问题后模型产生 UNKNOWN。该重复语义回答不是上下文身份保证；保留第一次实际续调、错误容量、取消、独立/流式续调及会话关闭的原有断言，并将真实返回值记录在最终结果，不改推理行为或重放历史。
+
+按上文构建命令使用固定 `ATELIER_NATIVE_BUILD=target/native/accelerated`、官方 ABI DLL、实际 LLVM 18.1.1 `LIBCLANG_PATH`，执行 `cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --release --all-targets` 通过；`cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets -- -D warnings`、`cargo fmt --manifest-path kernel-domain/Cargo.toml -- --check` 及 `git diff --check` 全部通过。`cargo fmt --all` 涉及上游生成绑定格式，未修改其文件；本项目格式检查使用无 `--all` 的指定清单命令。复用此前同基线 CPU、双 CUDA 原生回归证据，不重复底层算法测试。
+
+以官方归档的独立 Kernel 和两个实际原生域通过 `control attach`、`control handlers --scope business --domain engines --view full --json`、`call issue5_probe.verify ... --envelope --db <独立数据库>` 实测完成，外层真实 Durable 回执 `msg_1798843785196_dc00b9836fe140519222459a8bbcf46b_00000000000000000068`，status=completed，exit=0，实际 6.122 s。结果：
+
+- 活动 29 个入口；实际普通文本独立回答 UNKNOWN，真实 C4 文本输入与流式增量，摘要不重复全文。
+- 普通与会话四模式实际模型调用；同一内核会话单次续调 mango、流式续调 violet，均为实际 native context；容量拒绝及非空 call params 负例，真实 SessionDestroyed 事件；按实际输入排队取消和继续原有效会话。
+- 两卡标准资源槽实际占用、等待消息取消并返回明确终态；已经分配的流式请求不能被排队取消，真正流式调用取消后再次成功推理。
+- C4 正式 WAV、Whisper CPU 实际转录 `And so my fellow Americans ask not what your country can do for you. Ask what you can do for your country.`；实际单次片段与流增量相符；真实原生进度和历史 `progress_terminal` 因果字段通过断言。
+- 无模型、未绑定能力（通用/图像）、非法显卡参数和无消息取消均按公开业务错误/内核契约；不声称未绑定图像、视频、向量、全模态语言、特殊通用或媒体输出资产功能通过。
+- 真实 `control update engines --spec <空资产新配置> --pipe <独立通道>` 成功，old_pid=245820，新 pid=155296，instance_id=9。注册数量仍 29，Qwen/Whisper 模型目录分别由 4/2 个名字出现变为 0/0；活动、自描述依真实代际，不保留旧目录。两域显式 detach 后管理列表空，结束独立实例，两 GPU 恢复至各 9 MiB、0% 利用率。无生产更新。
+
+原始本地证据目录 `G:\Development\Engine5-Native-Acceptance-9829abc9`；最终 `probe-3.log` SHA256 `fa2b1b81dd48213c2d57ba9933bd2e31bdbaab3115fe0815c0c5c278d0a57b5a`，`handlers-active.json` `d6f789d1fd08509732d86c3a1a8c1738f8be5e0451f126bd19c180e86ec3d7ee`，`handlers-after-update-utf8.json` `0016a8dc54f178c745d4eca2494a9462fa7a3d2a8e8a7566048c1807dff95e1a`，`kernel.stdout.log` `14b81ace16b9e6476d633fb6c264474efdc411a9060d4ce8b9ad729fb2f6c154`。初次失败证据 `probe.log`、`probe-2.log` 保留。目录前后查询的第一次 PowerShell 非 UTF-8 输出无法解析，使用原 UTF-8 活动目录和正常 UTF-8 重读新目录验证，没有将乱码文件计为证据。
