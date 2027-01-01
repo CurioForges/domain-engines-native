@@ -15,13 +15,39 @@ pub use scheduler::{Job, Request, Scheduler};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Emit = dyn Fn(Value) -> Result<()> + Send + Sync;
+pub type Publish = dyn Fn(&str, &str) -> Result<Value> + Send + Sync;
+pub type Observe = dyn Fn(Observation<'_>) + Send + Sync;
+
+pub enum Observation<'a> {
+    Allocated(&'a [DeviceDemand]),
+    LoadFraction(f32),
+    RunPercent(i32),
+}
+
+#[derive(Default)]
+pub struct Services {
+    pub observe: Option<Arc<Observe>>,
+    /// Publish a closed staging file under a logical C4 path.
+    pub publish: Option<Arc<Publish>>,
+}
+
+impl Services {
+    pub fn observe(&self, event: Observation<'_>) {
+        if let Some(observe) = &self.observe {
+            observe(event);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
     Native(crate::Error),
     UnknownModel,
     Unsupported(&'static str),
+    UnsupportedCondition(&'static str),
     InvalidInput(&'static str),
+    InputUnreadable(std::io::Error),
+    OutputPublishFailed(String),
     ContextCapacity { required: usize, remaining: usize },
     ResourceUnavailable,
     QueuedCancelled,
@@ -36,7 +62,12 @@ impl fmt::Display for Error {
             Self::Native(error) => error.fmt(f),
             Self::UnknownModel => f.write_str("unknown model asset"),
             Self::Unsupported(reason) => write!(f, "unsupported: {reason}"),
+            Self::UnsupportedCondition(reason) => {
+                write!(f, "unsupported input condition: {reason}")
+            }
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
+            Self::InputUnreadable(error) => write!(f, "cannot read business input: {error}"),
+            Self::OutputPublishFailed(reason) => write!(f, "cannot publish output: {reason}"),
             Self::ContextCapacity {
                 required,
                 remaining,
@@ -120,6 +151,8 @@ pub struct Capability {
     pub session: bool,
     /// Standard generate/understand selection where the business defines it.
     pub intent: Option<&'static str>,
+    /// Public constraints or conditions of the deployed asset, when applicable.
+    pub conditions: Option<Value>,
     /// Only the general inference route uses an asset-defined business schema.
     pub special: Option<SpecialCapability>,
 }
@@ -179,6 +212,16 @@ pub trait Adapter: Send + Sync + 'static {
         plan: &Plan,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>>;
+
+    fn open_observed(
+        &self,
+        backend: &dyn Backend,
+        plan: &Plan,
+        stop: &StopToken,
+        _services: &Services,
+    ) -> Result<Box<dyn Context>> {
+        self.open(backend, plan, stop)
+    }
 }
 
 pub trait Context {
@@ -188,6 +231,16 @@ pub trait Context {
         emit: Option<&Emit>,
         stop: &StopToken,
     ) -> std::result::Result<Value, RunError>;
+
+    fn execute_with_services(
+        &mut self,
+        input: Value,
+        emit: Option<&Emit>,
+        stop: &StopToken,
+        _services: &Services,
+    ) -> std::result::Result<Value, RunError> {
+        self.execute(input, emit, stop)
+    }
 }
 
 /// The adapter owns the native mutation boundary. A failed call can keep its

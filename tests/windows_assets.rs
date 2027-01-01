@@ -2,8 +2,8 @@ use atelier_native_backends::{
     Artifact, Control, Device, DeviceId, DeviceKind, Load, OffloadSplit, Prepare, Registry,
     StopToken,
     assets::{
-        Adapter, Business, Capability, Catalog, Context, Delivery, Description, Error, Plan,
-        Request, Result, Route, RunError, Scheduler, Source, SpecialCapability,
+        Adapter, Business, Capability, Catalog, Context, Delivery, Description, Error, Observation,
+        Plan, Request, Result, Route, RunError, Scheduler, Source, SpecialCapability,
         models::{LlamaPlacement, LlamaText, TextTemplate, WhisperAudio},
     },
     llama, whisper,
@@ -54,6 +54,7 @@ fn request(id: &str, data: Value) -> Request {
         message_id: id.into(),
         data,
         emit: None,
+        services: Default::default(),
     }
 }
 
@@ -80,6 +81,7 @@ fn text_asset(model: &str, placement: LlamaPlacement) -> LlamaText {
                     route,
                     session: true,
                     intent: Some("generate"),
+                    conditions: None,
                     special: None,
                 })
                 .collect(),
@@ -133,6 +135,7 @@ fn cpu_assets() {
                         route,
                         session: false,
                         intent: Some("understand"),
+                        conditions: None,
                         special: None,
                     })
                     .collect(),
@@ -284,6 +287,15 @@ fn cpu_assets() {
     let segments = Arc::new(Mutex::new(vec![]));
     let copy = segments.clone();
     let mut streaming = audio_request("speech-stream");
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    streaming.services.observe = Some(Arc::new({
+        let progress = progress.clone();
+        move |event| {
+            if let Observation::RunPercent(percent) = event {
+                progress.lock().unwrap().push(percent);
+            }
+        }
+    }));
     streaming.emit = Some(Arc::new(move |event| {
         copy.lock().unwrap().push(event["segment"].clone());
         Ok(())
@@ -294,6 +306,7 @@ fn cpu_assets() {
         .wait()
         .unwrap();
     assert_eq!(summary["segment_count"], segments.lock().unwrap().len());
+    assert!(progress.lock().unwrap().iter().any(|percent| *percent > 0));
     assert_eq!(
         *segments.lock().unwrap(),
         *result["segments"].as_array().unwrap()
@@ -470,6 +483,7 @@ fn gpu_assets() {
                 route: GENERAL,
                 session: true,
                 intent: None,
+                conditions: None,
                 special: Some(SpecialCapability {
                     name: "fixture-continuation".into(),
                     input_schema: json!({"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"}}}),

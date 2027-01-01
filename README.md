@@ -26,6 +26,10 @@ Atelier next-generation native engine domain, independent Windows-first model-as
 
 `assets::Scheduler` 接收模型资产和部署可用的设备方案，使用原生后端的实时资源事实取得执行租用。开发接口、支持边界和 Windows 实测见 [#4 模型资产与资源调度](docs/issue-4-model-assets.md)。
 
+## 模块三的 Kernel 入口
+
+`kernel-domain` 通过官方生成的 Rust C ABI 绑定运行 `engines` 域。Windows 构建、部署配置、公开入口验收命令和已知阻塞见 [#5 实施与本地验收报告](docs/issue-5-kernel-processors.md)。
+
 ## Windows x86_64 构建
 
 在 x64 Visual Studio Developer PowerShell 7 中运行。需要 Rust MSVC 工具链、CMake、Ninja 和 LLVM 的 `libclang.dll`。如 LLVM 未在搜索路径上，把 `LIBCLANG_PATH` 设为其目录。Cargo 生成与固定头文件匹配的 C ABI 绑定。项目直接使用 llama.cpp/whisper.cpp DLL 和 IREE 的静态运行库。

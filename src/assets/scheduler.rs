@@ -1,4 +1,7 @@
-use super::{Adapter, Business, Catalog, Context, Delivery, Emit, Error, Plan, Result, Route};
+use super::{
+    Adapter, Business, Catalog, Context, Delivery, Emit, Error, Observation, Plan, Result, Route,
+    Services,
+};
 use crate::{Device, DeviceKind, DeviceUse, Registry, StopToken};
 use serde_json::Value;
 use std::{
@@ -16,6 +19,7 @@ pub struct Request {
     pub message_id: String,
     pub data: Value,
     pub emit: Option<Arc<Emit>>,
+    pub services: Services,
 }
 
 pub struct Job(mpsc::Receiver<Result<Value>>);
@@ -135,7 +139,7 @@ struct Core {
 
 pub struct Scheduler {
     core: Arc<Core>,
-    dispatcher: Option<JoinHandle<()>>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Scheduler {
@@ -182,7 +186,7 @@ impl Scheduler {
         started.recv().map_err(|_| Error::Closed)??;
         Ok(Self {
             core,
-            dispatcher: Some(dispatcher),
+            dispatcher: Mutex::new(Some(dispatcher)),
         })
     }
 
@@ -295,11 +299,15 @@ impl Scheduler {
         self.core.notify.notify_all();
     }
 
-    pub fn shutdown(mut self) {
-        self.core.close();
-        if let Some(dispatcher) = self.dispatcher.take() {
+    pub fn shutdown(&self) {
+        self.stop();
+        if let Some(dispatcher) = self.dispatcher.lock().unwrap().take() {
             let _ = dispatcher.join();
         }
+    }
+
+    pub fn stop(&self) {
+        self.core.close();
     }
 }
 
@@ -446,7 +454,8 @@ impl Core {
         };
         let stop =
             StopToken::either(Some(&call.stop), invalidation.as_ref()).expect("message stop");
-        let prepared = self.prepare(asset.as_ref(), &choice.plan, &stop);
+        let services = &call.request.services;
+        let prepared = self.prepare(asset.as_ref(), &choice.plan, &stop, services);
         lease.allocation_finished();
         let mut context = match prepared {
             Ok(context) => context,
@@ -456,6 +465,7 @@ impl Core {
                 return;
             }
         };
+        services.observe(Observation::Allocated(&choice.plan.devices));
         let (result, reusable) = run_context(context.as_mut(), &mut call, &stop);
         let Some(session) = session.as_deref().filter(|_| result.is_ok() && reusable) else {
             drop(context);
@@ -500,13 +510,14 @@ impl Core {
         adapter: &dyn Adapter,
         plan: &Plan,
         stop: &StopToken,
+        services: &Services,
     ) -> Result<Box<dyn Context>> {
         check_stop(stop)?;
         let registry = (self.registry)(Some(adapter.backend()))?;
         let backend = registry
             .get(adapter.backend())
             .ok_or(Error::Unsupported("asset backend"))?;
-        let context = adapter.open(backend, plan, stop)?;
+        let context = adapter.open_observed(backend, plan, stop, services)?;
         check_stop(stop)?;
         Ok(context)
     }
@@ -576,10 +587,11 @@ fn run_context(
     if let Err(error) = check_stop(stop) {
         return (Err(error), true);
     }
-    match context.execute(
+    match context.execute_with_services(
         std::mem::take(&mut call.request.data),
         call.request.emit.as_deref(),
         stop,
+        &call.request.services,
     ) {
         Ok(_) if stop.requested() => (Err(Error::Stopped), false),
         Ok(value) => (Ok(value), true),

@@ -1,7 +1,7 @@
 //! Native model adapters for the asset catalog.
 use super::{
-    Adapter, Context, Description, DeviceDemand, Emit, Error, Plan, Result, RunError, Source,
-    scheduler::check_stop,
+    Adapter, Context, Description, DeviceDemand, Emit, Error, Observation, Plan, Result, RunError,
+    Services, Source, scheduler::check_stop,
 };
 use crate::{
     Backend, Control, Device, DeviceUse, Event, Execution, GpuOffload, Load, Loaded, OffloadSplit,
@@ -105,6 +105,16 @@ impl Adapter for LlamaText {
         plan: &Plan,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>> {
+        self.open_observed(backend, plan, stop, &Services::default())
+    }
+
+    fn open_observed(
+        &self,
+        backend: &dyn Backend,
+        plan: &Plan,
+        stop: &StopToken,
+        services: &Services,
+    ) -> Result<Box<dyn Context>> {
         let limit = self
             .context
             .n_ctx
@@ -123,6 +133,11 @@ impl Adapter for LlamaText {
                 Some(plan.split.map_or(GpuOffload::Single, GpuOffload::Split))
             }
         };
+        let observe = |event: Event<'_>| {
+            if let Event::LoadFraction(fraction) = event {
+                services.observe(Observation::LoadFraction(fraction));
+            }
+        };
         let loaded = backend.load_selected(
             Load {
                 artifact: self.source.native(),
@@ -132,7 +147,7 @@ impl Adapter for LlamaText {
             offload,
             Control {
                 stop: Some(stop),
-                observer: None,
+                observer: services.observe.as_ref().map(|_| &observe as _),
             },
         )?;
         check_stop(stop)?;
@@ -400,7 +415,7 @@ fn read_text(value: &Value) -> Result<String> {
     let path = value["access_path"]
         .as_str()
         .ok_or(Error::InvalidInput("text or C4 UTF-8 file"))?;
-    Ok(std::fs::read_to_string(path)?)
+    std::fs::read_to_string(path).map_err(Error::InputUnreadable)
 }
 
 /// Speech recognition on a CPU Whisper asset. The input prompt is the native
@@ -481,6 +496,16 @@ impl Context for WhisperContext {
         emit: Option<&Emit>,
         stop: &StopToken,
     ) -> std::result::Result<Value, RunError> {
+        self.execute_with_services(input, emit, stop, &Services::default())
+    }
+
+    fn execute_with_services(
+        &mut self,
+        input: Value,
+        emit: Option<&Emit>,
+        stop: &StopToken,
+        services: &Services,
+    ) -> std::result::Result<Value, RunError> {
         if input["intent"] != "understand" {
             return Err(RunError::unchanged(Error::Unsupported(
                 "Whisper speech recognition intent",
@@ -489,7 +514,9 @@ impl Context for WhisperContext {
         let audio = input["input"]["audio"]["access_path"]
             .as_str()
             .ok_or_else(|| RunError::unchanged(Error::InvalidInput("C4 audio file")))?;
-        let bytes = std::fs::read(audio).map_err(RunError::unchanged)?;
+        let bytes = std::fs::read(audio)
+            .map_err(Error::InputUnreadable)
+            .map_err(RunError::unchanged)?;
         let samples = wave_samples(&bytes).map_err(RunError::unchanged)?;
         let hint = read_text(&input["input"]["prompt"]).map_err(RunError::unchanged)?;
         let options = whisper::FullOptions {
@@ -501,6 +528,9 @@ impl Context for WhisperContext {
         let stop = StopToken::either(Some(stop), Some(&output_stop)).expect("Whisper stop");
         let emit_result = std::sync::Mutex::new(Ok(()));
         let observe = |event: Event<'_>| {
+            if let Event::RunPercent(percent) = event {
+                services.observe(Observation::RunPercent(percent));
+            }
             if let (Event::Output(output), Some(emit)) = (event, emit)
                 && let Some(segment) = output.downcast_ref::<whisper::Segment>()
                 && !stop.requested()
@@ -522,7 +552,7 @@ impl Context for WhisperContext {
             },
             Control {
                 stop: Some(&stop),
-                observer: emit.map(|_| &observe as &(dyn Fn(Event<'_>) + Sync)),
+                observer: (emit.is_some() || services.observe.is_some()).then_some(&observe),
             },
         );
         emit_result
@@ -555,7 +585,9 @@ fn segment_json(segment: &whisper::Segment) -> Value {
 
 fn wave_samples(wav: &[u8]) -> Result<Vec<f32>> {
     if wav.get(..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
-        return Err(Error::Unsupported("Whisper input expects a PCM WAV"));
+        return Err(Error::UnsupportedCondition(
+            "Whisper input expects a PCM WAV",
+        ));
     }
     let mut rest = &wav[12..];
     let mut format = None;
@@ -585,7 +617,9 @@ fn wave_samples(wav: &[u8]) -> Result<Vec<f32>> {
         || format[4..8] != whisper::SAMPLE_RATE.to_le_bytes()
         || format[14..16] != [16, 0]
     {
-        return Err(Error::Unsupported("Whisper requires 16 kHz mono PCM16 WAV"));
+        return Err(Error::UnsupportedCondition(
+            "Whisper requires 16 kHz mono PCM16 WAV",
+        ));
     }
     if data.is_empty() || data.len() % 2 != 0 {
         return Err(Error::InvalidInput("incomplete WAV samples"));
