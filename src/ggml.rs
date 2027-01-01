@@ -92,6 +92,54 @@ impl Ggml {
             .collect())
     }
 
+    pub fn require_row_split(&self, ids: &[DeviceId], explicit_weights: bool) -> Result<()> {
+        let devices = self.raw_devices()?;
+        let selected = ids
+            .iter()
+            .map(|id| select_device(&devices, id).map(|(device, _)| device))
+            .collect::<Result<Vec<_>>>()?;
+        let registry = symbol::<unsafe extern "C" fn(RawDevice) -> *mut c_void>(
+            &self.base,
+            b"ggml_backend_dev_backend_reg\0",
+        )?;
+        let proc_address = symbol::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>(
+            &self.base,
+            b"ggml_backend_reg_get_proc_address\0",
+        )?;
+        let count = symbol::<unsafe extern "C" fn(*mut c_void) -> usize>(
+            &self.base,
+            b"ggml_backend_reg_dev_count\0",
+        )?;
+        let get = symbol::<unsafe extern "C" fn(*mut c_void, usize) -> RawDevice>(
+            &self.base,
+            b"ggml_backend_reg_dev_get\0",
+        )?;
+        // llama.cpp indexes the same weights by the selected device order,
+        // while the split buffer indexes by native registry ordinal. A prefix
+        // with explicit weights is safe because the tail is padded with zeros.
+        let first = selected
+            .first()
+            .ok_or(Error::Invalid("row split device set"))?;
+        let registry = unsafe { registry(*first) };
+        let supported = unsafe {
+            let native_count = count(registry);
+            !proc_address(registry, c"ggml_backend_split_buffer_type".as_ptr()).is_null()
+                && native_count >= selected.len()
+                && (native_count == selected.len() || explicit_weights)
+                && selected
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &device)| get(registry, index) == device)
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "row split requires a native split buffer and registry order; a prefix requires explicit weights",
+            ))
+        }
+    }
+
     pub fn raw_devices(&self) -> Result<Vec<(RawDevice, DeviceKind)>> {
         let count = symbol::<unsafe extern "C" fn() -> usize>(
             &self.registries,

@@ -62,6 +62,7 @@ static DESCRIPTION: Description = Description {
     precision: "Storage type is model-defined; flash_attn selects the native attention implementation.",
     sharding: "Unsupported; one GPU selection and native CPU operations.",
     offload_splits: &[],
+    offload_may_fallback_to_host: true,
     load_progress: Progress::Unsupported,
     load_stop: Stop::Unsupported,
     operations: OPERATIONS,
@@ -343,6 +344,11 @@ struct RunCallback<'a> {
 }
 
 impl Execution for State {
+    fn operation(&self, input: &dyn Any) -> Result<&'static str> {
+        options::<Input>(input, "expected whisper::Input")?;
+        Ok("full")
+    }
+
     fn execute(&mut self, input: &dyn Any, control: Control<'_>) -> Result<NativeOutput> {
         let input = options::<Input>(input, "expected whisper::Input")?;
         let full = &OPERATIONS[0];
