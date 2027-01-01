@@ -241,6 +241,7 @@ impl Iree {
                     name: unsafe { copy_string(info.name) },
                     kind,
                     selection: DeviceUse::Execution,
+                    physical_id: None,
                     total_bytes: None,
                     available_bytes: None,
                 })

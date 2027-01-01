@@ -259,7 +259,7 @@ impl Drop for State {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub enum Sampling {
     #[default]
     Greedy,
@@ -269,7 +269,7 @@ pub enum Sampling {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FullOptions {
     pub sampling: Sampling,
     pub n_threads: Option<i32>,

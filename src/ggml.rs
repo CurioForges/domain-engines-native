@@ -5,8 +5,14 @@ use libloading::os::windows::{
 };
 use std::{
     ffi::{CStr, c_char, c_void},
+    mem::MaybeUninit,
     path::Path,
 };
+
+#[allow(non_camel_case_types, non_upper_case_globals, dead_code)]
+mod raw {
+    include!(concat!(env!("OUT_DIR"), "/ggml-device.rs"));
+}
 
 pub(crate) type RawDevice = *mut c_void;
 
@@ -38,17 +44,9 @@ impl Ggml {
     }
 
     pub fn devices(&self) -> Result<Vec<Device>> {
-        let name = symbol::<unsafe extern "C" fn(RawDevice) -> *const c_char>(
+        let properties = symbol::<unsafe extern "C" fn(RawDevice, *mut raw::ggml_backend_dev_props)>(
             &self.base,
-            b"ggml_backend_dev_name\0",
-        )?;
-        let description = symbol::<unsafe extern "C" fn(RawDevice) -> *const c_char>(
-            &self.base,
-            b"ggml_backend_dev_description\0",
-        )?;
-        let memory = symbol::<unsafe extern "C" fn(RawDevice, *mut usize, *mut usize)>(
-            &self.base,
-            b"ggml_backend_dev_memory\0",
+            b"ggml_backend_dev_get_props\0",
         )?;
         let registry = symbol::<unsafe extern "C" fn(RawDevice) -> *mut c_void>(
             &self.base,
@@ -63,14 +61,19 @@ impl Ggml {
             .into_iter()
             .enumerate()
             .map(|(index, (raw, kind))| {
-                let (mut free, mut total) = (0, 0);
                 // Pointers belong to the live GGML registry; strings are copied.
-                let (native_id, name, driver) = unsafe {
-                    memory(raw, &mut free, &mut total);
+                let (native_id, name, driver, physical_id, free, total) = unsafe {
+                    // Zero the extra trailing capability flag for the older DLL.
+                    let mut info = MaybeUninit::<raw::ggml_backend_dev_props>::zeroed();
+                    properties(raw, info.as_mut_ptr());
+                    let info = info.assume_init();
                     (
-                        native_string(name(raw)),
-                        native_string(description(raw)),
+                        native_string(info.name),
+                        native_string(info.description),
                         native_string(registry_name(registry(raw))),
+                        (!info.device_id.is_null()).then(|| native_string(info.device_id)),
+                        info.memory_free,
+                        info.memory_total,
                     )
                 };
                 let selection = match kind {
@@ -85,6 +88,7 @@ impl Ggml {
                     driver,
                     kind,
                     selection,
+                    physical_id,
                     total_bytes: (total != 0).then_some(total as u64),
                     available_bytes: (total != 0).then_some(free as u64),
                 }

@@ -1,557 +1,383 @@
-mod support;
-
 use atelier_native_backends::{
-    Artifact, Control, Device, DeviceId, DeviceKind, Error as NativeError, Event, Load,
-    OffloadSplit, Prepare, Registry, Stop, StopToken,
+    Artifact, Control, Device, DeviceId, DeviceKind, Load, OffloadSplit, Prepare, Registry,
+    StopToken,
     assets::{
-        Acquire, Asset, DeviceMatch, Error, Profile, Resources, Result, ResultDelivery, Scheduler,
-        Source, SplitDevice, Target, Unavailable,
+        Adapter, Business, Capability, Catalog, Context, Delivery, Description, Error, Plan,
+        Request, Result, Route, RunError, Scheduler, Source, SpecialCapability,
+        models::{LlamaPlacement, LlamaText, TextTemplate, WhisperAudio},
     },
-    iree, llama, whisper,
+    llama, whisper,
 };
+use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
-use support::pcm_wav;
+
+const TEXT: Route = Route {
+    business: Business::Text,
+    delivery: Delivery::Single,
+};
+const STREAM: Route = Route {
+    business: Business::Text,
+    delivery: Delivery::Stream,
+};
+const GENERAL: Route = Route {
+    business: Business::Inference,
+    delivery: Delivery::Single,
+};
+const MIB: u64 = 1024 * 1024;
 
 #[test]
-#[ignore = "requires the pinned Windows backends and model assets described in README"]
+#[ignore = "requires pinned Windows backend builds and model fixtures"]
 fn windows_asset_contract() {
-    let fixtures = Path::new("target/fixtures");
-    let registry = unsafe { Registry::with_builtins() }.unwrap();
-    let mut assets = Scheduler::new(unsafe { Registry::with_builtins() }.unwrap());
-    let llama_backend = registry.get("llama.cpp").unwrap();
-    let cpu = llama_backend
-        .devices()
-        .unwrap()
-        .devices
-        .into_iter()
-        .find(|device| device.kind == DeviceKind::Cpu)
-        .unwrap();
-    assert!(cpu.available_bytes.unwrap() > 1024 * 1024);
-    println!("native CPU available bytes: {:?}", cpu.available_bytes);
-    llama_assets(&mut assets, fixtures);
-    whisper_assets(&mut assets, fixtures);
-    iree_assets(&mut assets, &registry, fixtures);
+    cpu_assets();
     if std::env::var_os("ATELIER_TEST_GPU").is_some() {
-        gpu_assets(&mut assets, &registry, fixtures);
+        gpu_assets();
+    }
+    if std::env::var_os("ATELIER_TEST_QWEN").is_some() {
+        qwen_context();
     }
 }
 
-fn file(fixtures: &Path, name: &str) -> Source {
-    Source::File(fixtures.join(name))
+fn builtin(catalog: Catalog) -> Scheduler {
+    unsafe { Scheduler::with_builtins(catalog) }.unwrap()
 }
 
-fn one(device: DeviceMatch, min_available_bytes: Option<u64>) -> Target {
-    Target::One {
-        device,
-        min_available_bytes,
+fn file(name: &str) -> Source {
+    Source::File(PathBuf::from("target/fixtures").join(name))
+}
+
+fn request(id: &str, data: Value) -> Request {
+    Request {
+        message_id: id.into(),
+        data,
+        emit: None,
     }
 }
 
-fn cpu() -> Target {
-    one(DeviceMatch::Kind(DeviceKind::Cpu), Some(1024 * 1024))
+fn prompt(id: &str, text: &str) -> Request {
+    request(id, json!({"intent":"generate","input":{"prompt":text}}))
 }
 
-fn llama_profile(name: &str, target: Target, kv: llama::KvType) -> Profile {
-    let tensor_split = match &target {
-        Target::Split { devices, .. } => vec![1.0; devices.len()],
-        _ => vec![],
-    };
-    Profile {
-        name: name.into(),
-        target,
-        load_options: Box::new(llama::ModelOptions {
-            tensor_split,
-            ..Default::default()
-        }),
-        prepare_options: Box::new(llama::ContextOptions {
-            n_ctx: Some(128),
-            n_threads: Some(2),
-            type_k: Some(kv),
-            type_v: Some(kv),
-            ..Default::default()
-        }),
-    }
+fn generic(id: &str) -> Request {
+    request(
+        id,
+        json!({"capability":"fixture-continuation","input":{"prompt":"Once upon a time"}}),
+    )
 }
 
-fn stories(model: &str, precision: &str, source: Source, profiles: Vec<Profile>) -> Asset {
-    Asset {
-        model: model.into(),
-        revision: "stories260k".into(),
-        weight_precision: precision.into(),
-        backend: "llama.cpp",
-        source,
-        operations: vec!["decode", "tokenize"],
-        profiles,
-    }
-}
-
-fn step(
-    resources: &mut Resources<'_>,
-    tokens: Vec<i32>,
-    delivery: ResultDelivery,
-    control: Control<'_>,
-) -> Result<i32> {
-    let output = resources.execute(
-        &llama::Input::Batch {
-            encode: false,
-            batch: llama::Batch {
-                data: llama::BatchData::Tokens(tokens),
-                positions: vec![],
-                sequence_ids: vec![],
-                output: vec![],
-            },
-            read: llama::Read::None,
-            sample: Some(llama::Sampler::Greedy),
+fn text_asset(model: &str, placement: LlamaPlacement) -> LlamaText {
+    LlamaText {
+        description: Description {
+            model: model.into(),
+            revision: "stories260k".into(),
+            weight_precision: "F32".into(),
+            capabilities: [TEXT, STREAM]
+                .into_iter()
+                .map(|route| Capability {
+                    route,
+                    session: true,
+                    intent: Some("generate"),
+                    special: None,
+                })
+                .collect(),
         },
-        delivery,
-        control,
-    )?;
-    let llama::Output::Batch {
-        token: Some((token, _)),
-        ..
-    } = *output.downcast::<llama::Output>().unwrap()
-    else {
-        panic!("expected sampled token")
-    };
-    Ok(token)
+        source: file("stories260K.gguf"),
+        placement,
+        model: llama::ModelOptions::default(),
+        context: llama::ContextOptions {
+            n_ctx: Some(256),
+            n_batch: Some(128),
+            n_threads: Some(2),
+            type_k: Some(llama::KvType::F32),
+            type_v: Some(llama::KvType::F32),
+            ..Default::default()
+        },
+        max_output_tokens: 8,
+        sampler: llama::Sampler::Greedy,
+        template: TextTemplate::Plain,
+    }
 }
 
-fn llama_assets(assets: &mut Scheduler, fixtures: &Path) {
-    let f32_model = || {
-        stories(
-            "stories/f32",
-            "F32",
-            file(fixtures, "stories260K.gguf"),
-            vec![llama_profile("cpu", cpu(), llama::KvType::F32)],
-        )
+fn host() -> LlamaPlacement {
+    LlamaPlacement::Cpu { bytes: 8 * MIB }
+}
+
+fn cpu_assets() {
+    let mut catalog = Catalog::default();
+    catalog.register(text_asset("stories/f32", host())).unwrap();
+    let mut quantized = text_asset("stories/quantized", host());
+    quantized.description.weight_precision = "F16/Q4_0".into();
+    quantized.source = file("stories260K-q4_0.gguf");
+    catalog.register(quantized).unwrap();
+
+    let audio = Route {
+        business: Business::Audio,
+        delivery: Delivery::Single,
     };
-    assets.register(f32_model()).unwrap();
-    assets
-        .register(stories(
-            "stories/q4",
-            "F16/Q4_0",
-            file(fixtures, "stories260K-q4_0.gguf"),
-            vec![llama_profile("cpu", cpu(), llama::KvType::F16)],
-        ))
+    let audio_stream = Route {
+        business: Business::Audio,
+        delivery: Delivery::Stream,
+    };
+    catalog
+        .register(WhisperAudio {
+            description: Description {
+                model: "whisper/tiny-en-q5".into(),
+                revision: "tiny.en".into(),
+                weight_precision: "Q5_1".into(),
+                capabilities: [audio, audio_stream]
+                    .into_iter()
+                    .map(|route| Capability {
+                        route,
+                        session: false,
+                        intent: Some("understand"),
+                        special: None,
+                    })
+                    .collect(),
+            },
+            source: file("ggml-tiny.en-q5_1.bin"),
+            host_bytes: 256 * MIB,
+            model: whisper::ModelOptions {
+                flash_attn: Some(false),
+            },
+            options: whisper::FullOptions {
+                n_threads: Some(2),
+                ..Default::default()
+            },
+        })
         .unwrap();
-    assert!(matches!(
-        assets.register(f32_model()),
-        Err(Error::Backend(NativeError::Invalid(_)))
-    ));
-    assert!(matches!(
-        assets.describe("stories"),
-        Err(Error::UnknownModel(_))
-    ));
+    let scheduler = builtin(catalog);
     assert_eq!(
-        assets.describe("stories/q4").unwrap().weight_precision,
+        scheduler
+            .catalog()
+            .describe("stories/quantized")
+            .unwrap()
+            .weight_precision,
         "F16/Q4_0"
     );
+    let input = "Once upon a time";
+    let output = scheduler
+        .ordinary(TEXT, "stories/f32", prompt("ordinary", input))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let independent = scheduler
+        .ordinary(TEXT, "stories/f32", prompt("independent", input))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(output, independent);
+    assert!(output["text"].as_str().is_some_and(|text| !text.is_empty()));
+    scheduler
+        .ordinary(TEXT, "stories/quantized", prompt("quantized", input))
+        .unwrap()
+        .wait()
+        .unwrap();
 
-    let bytes = |model| {
-        assets
-            .ordinary(model, Acquire::default(), |resources| {
-                assert_eq!(resources.placement().unwrap().0, "cpu");
-                let facts = resources.facts().unwrap();
-                let weight_bytes = facts.weight_bytes.unwrap();
-                assert_eq!(facts.operations.len(), 2);
-                assert_eq!(
-                    facts
-                        .operations
-                        .iter()
-                        .find(|op| op.name == "decode")
-                        .unwrap()
-                        .stop,
-                    Stop::NativeCpuOnly
-                );
-                step(
-                    resources,
-                    vec![1],
-                    ResultDelivery::Single,
-                    Control::default(),
-                )?;
-                Ok(weight_bytes)
-            })
+    let received = Arc::new(Mutex::new(String::new()));
+    let mut stream = prompt("stream", input);
+    let copy = received.clone();
+    stream.emit = Some(Arc::new(move |chunk| {
+        copy.lock()
             .unwrap()
-    };
-    let full = bytes("stories/f32");
-    let quantized = bytes("stories/q4");
-    assert!(quantized < full);
-    println!("same model revision, distinct native weight sizes: F32 {full}, F16/Q4_0 {quantized}");
-
-    let cancel = StopToken::default();
-    let load_progress = |event: Event<'_>| {
-        assert!(matches!(event, Event::LoadFraction(_)));
-        cancel.request();
-    };
-    let cancelled = assets.ordinary(
-        "stories/f32",
-        Acquire {
-            load_control: Control {
-                stop: Some(&cancel),
-                observer: Some(&load_progress),
-            },
-            ..Acquire::default()
-        },
-        |_| panic!("cancelled native load started an execution"),
-    );
-    assert!(matches!(
-        cancelled,
-        Err::<(), _>(Error::Backend(NativeError::Stopped))
-    ));
-
-    let tokens = Mutex::new(Vec::new());
-    let stream = |event: Event<'_>| {
-        let Event::Output(output) = event else {
-            panic!("expected decode step")
-        };
-        let Some(llama::Output::Batch {
-            token: Some((token, _)),
-            ..
-        }) = output.downcast_ref()
-        else {
-            panic!("expected a native batch")
-        };
-        tokens.lock().unwrap().push(*token);
-    };
-    let stream_control = || Control {
-        observer: Some(&stream),
-        stop: None,
-    };
-    assets
-        .ordinary("stories/f32", Acquire::default(), |resources| {
-            let first = step(resources, vec![1], ResultDelivery::Stream, stream_control())?;
-            let second = step(
-                resources,
-                vec![first],
-                ResultDelivery::Stream,
-                stream_control(),
-            )?;
-            assert_eq!(*tokens.lock().unwrap(), [first, second]);
-            Ok(())
-        })
+            .push_str(chunk["text"].as_str().unwrap());
+        Ok(())
+    }));
+    let summary = scheduler
+        .ordinary(STREAM, "stories/f32", stream)
+        .unwrap()
+        .wait()
         .unwrap();
+    assert!(summary["text_chunk_count"].as_u64().unwrap() > 0);
+    assert_eq!(*received.lock().unwrap(), output["text"].as_str().unwrap());
 
-    let invalidation = StopToken::default();
-    let mut session = assets
-        .session("stories/f32", Acquire::default(), &invalidation)
+    scheduler
+        .open_session(TEXT, "cpu-session", "stories/f32", prompt("open", input))
+        .unwrap()
+        .wait()
         .unwrap();
-    let first = step(
-        &mut session,
-        vec![1],
-        ResultDelivery::Single,
-        Control::default(),
-    )
-    .unwrap();
-    tokens.lock().unwrap().clear();
-    let second = step(
-        &mut session,
-        vec![first],
-        ResultDelivery::Stream,
-        stream_control(),
-    )
-    .unwrap();
-    assert_eq!(*tokens.lock().unwrap(), [second]);
-    assert!(session.facts().is_some());
-    invalidation.request();
+    let bad = scheduler
+        .call_session(
+            "cpu-session",
+            request("bad-input", json!({"intent":"generate","input":{}})),
+        )
+        .unwrap()
+        .wait();
+    assert!(matches!(bad, Err(Error::InvalidInput(_))));
+    let over_capacity = scheduler
+        .call_session("cpu-session", prompt("too-long", &" hello".repeat(400)))
+        .unwrap()
+        .wait();
+    assert!(matches!(over_capacity, Err(Error::ContextCapacity { .. })));
+    scheduler
+        .call_session("cpu-session", prompt("continue", " The girl"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    scheduler.release_session("cpu-session");
     assert!(matches!(
-        step(
-            &mut session,
-            vec![second],
-            ResultDelivery::Single,
-            Control::default()
-        ),
-        Err(Error::Backend(NativeError::Stopped))
+        scheduler.call_session("cpu-session", prompt("closed", input)),
+        Err(Error::ContextUnavailable(None))
     ));
-    assert!(session.facts().is_none());
 
-    let failure = assets.ordinary("stories/f32", Acquire::default(), |resources| {
-        let result = resources.execute(
-            &llama::Input::ClearMemory { data: false },
-            ResultDelivery::Single,
-            Control::default(),
-        );
-        assert!(resources.placement().is_none());
-        result.map(|_| ())
-    });
+    let (entered, witness) = mpsc::channel();
+    let (unblock, gate) = mpsc::channel();
+    let gate = Mutex::new(Some(gate));
+    let mut opening = prompt("stream-open", input);
+    opening.emit = Some(Arc::new(|_| Ok(())));
+    scheduler
+        .open_session(STREAM, "stream-session", "stories/f32", opening)
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut first = prompt("first-turn", " One day");
+    first.emit = Some(Arc::new(move |_| {
+        if let Some(gate) = gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(12)).unwrap();
+        }
+        Ok(())
+    }));
+    let first_job = scheduler.call_session("stream-session", first).unwrap();
+    witness.recv_timeout(Duration::from_secs(12)).unwrap();
+    let mut cancelled = prompt("queued-turn", " queued input");
+    cancelled.emit = Some(Arc::new(|_| panic!("cancelled turn emitted")));
+    let cancelled = scheduler.call_session("stream-session", cancelled).unwrap();
+    assert!(scheduler.cancel_queued("queued-turn"));
+    assert!(matches!(cancelled.wait(), Err(Error::QueuedCancelled)));
+    assert!(!scheduler.cancel_queued("first-turn"));
+    unblock.send(()).unwrap();
+    first_job.wait().unwrap();
+    let mut fails = prompt("mutated-turn", " Then she");
+    fails.emit = Some(Arc::new(|_| Err(Error::InvalidInput("closed consumer"))));
+    let failed = scheduler
+        .call_session("stream-session", fails)
+        .unwrap()
+        .wait();
+    assert!(matches!(failed, Err(Error::ContextUnavailable(Some(_)))));
     assert!(matches!(
-        failure,
-        Err(Error::Backend(NativeError::Unsupported(_)))
+        scheduler.call_session("stream-session", prompt("tainted", input)),
+        Err(Error::ContextUnavailable(None))
     ));
-    assert_eq!(bytes("stories/f32"), full);
-}
 
-fn whisper_assets(assets: &mut Scheduler, fixtures: &Path) {
-    let make_asset = |model: &str, target| Asset {
-        model: model.into(),
-        revision: "tiny.en".into(),
-        weight_precision: "Q5_1".into(),
-        backend: "whisper.cpp",
-        source: file(fixtures, "ggml-tiny.en-q5_1.bin"),
-        operations: vec!["full"],
-        profiles: vec![Profile {
-            name: "only".into(),
-            target,
-            load_options: Box::new(whisper::ModelOptions {
-                flash_attn: Some(false),
+    let audio_request = |id| {
+        request(
+            id,
+            json!({
+                "intent":"understand",
+                "input":{"prompt":"Presidential speech", "audio":{
+                    "owner":"fixture","virtual_path":"jfk.wav",
+                    "access_path":"target/upstream/whisper/samples/jfk.wav","size":352078,
+                    "file_type":"wav","created_at":1,"updated_at":1
+                }}
             }),
-            prepare_options: Box::new(()),
-        }],
+        )
     };
-    assets
-        .register(make_asset("english/tiny-q5", cpu()))
+    let result = scheduler
+        .ordinary(audio, "whisper/tiny-en-q5", audio_request("speech"))
+        .unwrap()
+        .wait()
         .unwrap();
-    let input = whisper::Input {
-        samples: pcm_wav(&PathBuf::from("target/upstream/whisper/samples/jfk.wav")),
-        params: whisper::FullOptions {
-            n_threads: Some(2),
-            ..Default::default()
-        },
-    };
-    let observed = Mutex::new(Vec::new());
-    let observe = |event: Event<'_>| {
-        if let Event::Output(segment) = event {
-            observed.lock().unwrap().push(
-                segment
-                    .downcast_ref::<whisper::Segment>()
-                    .unwrap()
-                    .text
-                    .clone(),
-            );
-        }
-    };
-    let control = || Control {
-        observer: Some(&observe),
-        stop: None,
-    };
-    assets
-        .ordinary("english/tiny-q5", Acquire::default(), |resources| {
-            let facts = resources
-                .facts()
-                .unwrap()
-                .native
-                .as_ref()
-                .unwrap()
-                .downcast_ref::<whisper::ModelFacts>()
-                .unwrap();
-            assert!(!facts.multilingual);
-            resources.execute(&input, ResultDelivery::Single, control())?;
-            assert!(observed.lock().unwrap().is_empty());
-            let result = resources.execute(&input, ResultDelivery::Stream, control())?;
-            let result = result.downcast::<whisper::Output>().unwrap();
-            assert!(!result.segments.is_empty());
-            assert_eq!(
-                *observed.lock().unwrap(),
-                result
-                    .segments
+    assert!(!result["segments"].as_array().unwrap().is_empty());
+    let segments = Arc::new(Mutex::new(vec![]));
+    let copy = segments.clone();
+    let mut streaming = audio_request("speech-stream");
+    streaming.emit = Some(Arc::new(move |event| {
+        copy.lock().unwrap().push(event["segment"].clone());
+        Ok(())
+    }));
+    let summary = scheduler
+        .ordinary(audio_stream, "whisper/tiny-en-q5", streaming)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(summary["segment_count"], segments.lock().unwrap().len());
+    assert_eq!(
+        *segments.lock().unwrap(),
+        *result["segments"].as_array().unwrap()
+    );
+    assert!(matches!(
+        scheduler.open_session(
+            audio,
+            "unsupported",
+            "whisper/tiny-en-q5",
+            audio_request("speech-session")
+        ),
+        Err(Error::Unsupported(_))
+    ));
+    scheduler.shutdown();
+}
+
+type Opened = Arc<Mutex<Vec<(String, Vec<DeviceId>)>>>;
+
+struct Probe {
+    asset: LlamaText,
+    permit: Vec<DeviceId>,
+    opened: Opened,
+    generic: bool,
+}
+
+impl Adapter for Probe {
+    fn description(&self) -> &Description {
+        self.asset.description()
+    }
+    fn backend(&self) -> &'static str {
+        self.asset.backend()
+    }
+    fn plans(&self, devices: &[Device]) -> Vec<Plan> {
+        self.asset
+            .plans(devices)
+            .into_iter()
+            .filter(|plan| {
+                plan.devices
                     .iter()
-                    .map(|segment| segment.text.clone())
-                    .collect::<Vec<_>>()
-            );
-            Ok(())
-        })
-        .unwrap();
-
-    // Invalidate from another thread while a native callback holds the run open.
-    let invalidation = StopToken::default();
-    let mut session = assets
-        .session("english/tiny-q5", Acquire::default(), &invalidation)
-        .unwrap();
-    let invalidate = |event: Event<'_>| {
-        if matches!(event, Event::RunPercent(_)) {
-            std::thread::scope(|scope| scope.spawn(|| invalidation.request()).join().unwrap());
-        }
-    };
-    let stopped = session.execute(
-        &input,
-        ResultDelivery::Stream,
-        Control {
-            observer: Some(&invalidate),
-            stop: None,
-        },
-    );
-    assert!(matches!(stopped, Err(Error::Backend(NativeError::Stopped))));
-    assert!(session.facts().is_none());
-    let mut session = assets
-        .session("english/tiny-q5", Acquire::default(), &StopToken::default())
-        .unwrap();
-    session.release();
-    assert!(session.facts().is_none());
-
-    if std::env::var_os("ATELIER_TEST_GPU").is_some() {
-        assets
-            .register(make_asset(
-                "english/tiny-q5-gpu",
-                one(DeviceMatch::Kind(DeviceKind::Gpu), None),
-            ))
-            .unwrap();
-        assert!(
-            matches!(assets.ordinary("english/tiny-q5-gpu", Acquire::default(), |_| Ok(())),
-            Err(Error::NoPlacement(reasons)) if reasons.iter().any(|(_, reason)| matches!(reason, Unavailable::NativeHostFallback(_))))
-        );
-    }
-}
-
-fn iree_asset(model: &str, source: Source, device: DeviceId, budget: Option<u64>) -> Asset {
-    Asset {
-        model: model.into(),
-        revision: "native-contract".into(),
-        weight_precision: "compiled".into(),
-        backend: "iree",
-        source,
-        operations: vec!["invoke"],
-        profiles: vec![Profile {
-            name: "hal".into(),
-            target: one(DeviceMatch::Id(device), budget),
-            load_options: Box::new(()),
-            prepare_options: Box::new(iree::SessionOptions::default()),
-        }],
-    }
-}
-
-fn invoke(resources: &mut Resources<'_>, export: &str) -> Result<()> {
-    let output = resources.execute(
-        &iree::Call {
-            export: export.into(),
-            inputs: vec![iree::Argument::Scalar(iree::Scalar::I32(9))],
-        },
-        ResultDelivery::Single,
-        Control::default(),
-    )?;
-    assert!(matches!(
-        output.downcast::<Vec<iree::Value>>().unwrap().as_slice(),
-        [iree::Value::Scalar(iree::Scalar::I32(10))]
-    ));
-    Ok(())
-}
-
-fn iree_assets(assets: &mut Scheduler, registry: &Registry, fixtures: &Path) {
-    let inventory = registry.get("iree").unwrap().devices().unwrap();
-    let host = inventory
-        .devices
-        .iter()
-        .find(|device| device.driver == "local-sync")
-        .unwrap();
-    assert_eq!(host.available_bytes, None);
-    let archive = std::fs::read(fixtures.join("native-contract.vmfb"))
-        .unwrap()
-        .into_boxed_slice();
-    assets
-        .register(iree_asset(
-            "vm/cpu",
-            Source::Bytes(archive.clone()),
-            host.id.clone(),
-            None,
-        ))
-        .unwrap();
-    assets
-        .register(iree_asset(
-            "vm/cpu-budgeted",
-            Source::Bytes(archive),
-            host.id.clone(),
-            Some(1),
-        ))
-        .unwrap();
-    assert!(
-        matches!(assets.ordinary("vm/cpu-budgeted", Acquire::default(), |_| Ok(())),
-        Err(Error::NoPlacement(reasons)) if matches!(reasons[0].1, Unavailable::MemoryUnknown { .. }))
-    );
-    let mut session = assets
-        .session("vm/cpu", Acquire::default(), &StopToken::default())
-        .unwrap();
-    let facts = session.facts().unwrap();
-    assert_eq!(facts.operations[0].stop, Stop::Unsupported);
-    assert!(!ResultDelivery::Stream.supported_by(&facts.operations[0]));
-    let exports = facts
-        .native
-        .as_ref()
-        .unwrap()
-        .downcast_ref::<Vec<iree::Export>>()
-        .unwrap();
-    assert!(
-        exports
-            .iter()
-            .any(|export| export.name == "native_contract.increment")
-    );
-    invoke(&mut session, "native_contract.increment").unwrap();
-    assert!(matches!(
-        invoke(&mut session, "native_contract.missing"),
-        Err(Error::Backend(NativeError::Native { .. }))
-    ));
-    assert!(session.facts().is_none());
-    assets
-        .ordinary("vm/cpu", Acquire::default(), |resources| {
-            invoke(resources, "native_contract.increment")
-        })
-        .unwrap();
-    let stream = assets.ordinary("vm/cpu", Acquire::default(), |resources| {
-        resources.execute(
-            &iree::Call {
-                export: "native_contract.increment".into(),
-                inputs: vec![],
-            },
-            ResultDelivery::Stream,
-            Control {
-                observer: Some(&|_| panic!("IREE streamed output")),
-                stop: None,
-            },
-        )
-    });
-    assert!(matches!(
-        stream,
-        Err(Error::Backend(NativeError::Unsupported(_)))
-    ));
-    let progress = assets.ordinary("vm/cpu", Acquire::default(), |resources| {
-        resources.execute(
-            &iree::Call {
-                export: "native_contract.increment".into(),
-                inputs: vec![],
-            },
-            ResultDelivery::Single,
-            Control {
-                observer: Some(&|_| panic!("IREE emitted progress")),
-                stop: None,
-            },
-        )
-    });
-    assert!(matches!(
-        progress,
-        Err(Error::Backend(NativeError::Unsupported(_)))
-    ));
-
-    if std::env::var_os("ATELIER_TEST_GPU").is_some() {
-        let vulkan = inventory
-            .devices
-            .iter()
-            .find(|device| device.driver == "vulkan")
-            .unwrap();
-        println!(
-            "IREE explicit HAL selection: {}, {}",
-            vulkan.id.0, vulkan.name
-        );
-        assets
-            .register(iree_asset(
-                "vm/vulkan",
-                file(fixtures, "native-contract-vulkan.vmfb"),
-                vulkan.id.clone(),
-                None,
-            ))
-            .unwrap();
-        assets
-            .ordinary("vm/vulkan", Acquire::default(), |resources| {
-                assert_eq!(
-                    resources.placement().unwrap().1,
-                    std::slice::from_ref(&vulkan.id)
-                );
-                invoke(resources, "native_contract.increment")
+                    .all(|item| self.permit.contains(&item.device))
             })
-            .unwrap();
+            .collect()
+    }
+    fn open(
+        &self,
+        backend: &dyn atelier_native_backends::Backend,
+        plan: &Plan,
+        stop: &StopToken,
+    ) -> Result<Box<dyn Context>> {
+        let context = self.asset.open(backend, plan, stop)?;
+        self.opened.lock().unwrap().push((
+            self.description().model.clone(),
+            plan.devices
+                .iter()
+                .map(|device| device.device.clone())
+                .collect(),
+        ));
+        if self.generic {
+            Ok(Box::new(Generic(context)))
+        } else {
+            Ok(context)
+        }
     }
 }
 
-fn cuda_devices(registry: &Registry, backend: &str) -> Vec<Device> {
+struct Generic(Box<dyn Context>);
+
+impl Context for Generic {
+    fn execute(
+        &mut self,
+        input: Value,
+        _: Option<&atelier_native_backends::assets::Emit>,
+        stop: &StopToken,
+    ) -> std::result::Result<Value, RunError> {
+        let result = self.0.execute(
+            json!({"intent":"generate","input":input["input"]}),
+            None,
+            stop,
+        )?;
+        Ok(json!({"capability":"fixture-continuation","result":{"continuation":result["text"]}}))
+    }
+}
+
+fn cuda(registry: &Registry, backend: &str) -> Vec<Device> {
     registry
         .get(backend)
         .unwrap()
@@ -559,279 +385,478 @@ fn cuda_devices(registry: &Registry, backend: &str) -> Vec<Device> {
         .unwrap()
         .devices
         .into_iter()
-        .filter(|device| device.driver == "CUDA")
+        .filter(|device| device.kind == DeviceKind::Gpu && device.driver == "CUDA")
         .collect()
 }
 
-fn memory(registry: &Registry, id: &DeviceId) -> u64 {
-    cuda_devices(registry, "llama.cpp")
-        .iter()
-        .find(|device| &device.id == id)
+fn free(registry: &Registry, id: &DeviceId) -> u64 {
+    cuda(registry, "llama.cpp")
+        .into_iter()
+        .find(|device| device.id == *id)
         .unwrap()
         .available_bytes
         .unwrap()
 }
 
-fn gpu_assets(assets: &mut Scheduler, registry: &Registry, fixtures: &Path) {
-    let cuda = cuda_devices(registry, "llama.cpp");
-    let [first, second] = cuda.as_slice() else {
-        panic!("dual-CUDA acceptance requires two cards")
+fn gpu_assets() {
+    let registry = unsafe { Registry::with_builtins() }.unwrap();
+    let cuda_devices = cuda(&registry, "llama.cpp");
+    let [first, second] = cuda_devices.as_slice() else {
+        panic!("requires two CUDA GPUs")
     };
-    let before = memory(registry, &first.id);
-    let whisper_backend = registry.get("whisper.cpp").unwrap();
-    let whisper_cuda = cuda_devices(registry, "whisper.cpp");
-    let pressure_device = whisper_cuda
+    let ids = vec![first.id.clone(), second.id.clone()];
+    let whisper_cuda = cuda(&registry, "whisper.cpp");
+    assert_ne!(first.physical_id, second.physical_id);
+    for device in &cuda_devices {
+        assert!(device.physical_id.is_some());
+        assert!(
+            whisper_cuda
+                .iter()
+                .any(|other| other.physical_id == device.physical_id)
+        );
+    }
+    let whisper = registry.get("whisper.cpp").unwrap();
+    let pressure_id = whisper_cuda
         .iter()
-        .find(|device| device.native_id == first.native_id)
-        .unwrap();
-    let pressure = whisper_backend
-        .load(
-            Load {
-                artifact: Artifact::File(&fixtures.join("ggml-tiny.en-q5_1.bin")),
-                devices: std::slice::from_ref(&pressure_device.id),
-                options: &whisper::ModelOptions {
-                    flash_attn: Some(false),
+        .find(|device| device.physical_id == first.physical_id)
+        .unwrap()
+        .id
+        .clone();
+    let pressure_path = PathBuf::from("target/fixtures/ggml-tiny.en-q5_1.bin");
+    let pressure_options = whisper::ModelOptions {
+        flash_attn: Some(false),
+    };
+    let pressure = || {
+        let weights = whisper
+            .load(
+                Load {
+                    artifact: Artifact::File(&pressure_path),
+                    devices: std::slice::from_ref(&pressure_id),
+                    options: &pressure_options,
                 },
-            },
-            Control::default(),
-        )
-        .unwrap();
-    let pressure_state = pressure
-        .prepare(Prepare {
-            devices: &[],
-            options: &(),
-        })
-        .unwrap();
-    let held = memory(registry, &first.id);
-    assert!(before > held);
-    let floor = held + (before - held) / 2;
-    assert!(memory(registry, &second.id) > floor);
-    println!(
-        "{} availability before/with native pressure: {before}/{held}, profile budget {floor}",
-        first.native_id
-    );
-    let model_path = || file(fixtures, "stories260K.gguf");
-    let gpu = || one(DeviceMatch::Id(first.id.clone()), Some(floor));
-    assets
-        .register(stories(
-            "stories/cpu-or-gpu",
-            "F32",
-            model_path(),
-            vec![
-                llama_profile("cpu", cpu(), llama::KvType::F32),
-                llama_profile("cuda", gpu(), llama::KvType::F16),
-            ],
-        ))
-        .unwrap();
-    assets
-        .register(stories(
-            "stories/available-cuda",
-            "F32",
-            model_path(),
-            vec![llama_profile(
-                "available",
-                one(DeviceMatch::Kind(DeviceKind::Gpu), Some(floor)),
-                llama::KvType::F16,
-            )],
-        ))
-        .unwrap();
-    let select = |profile| Acquire {
-        profile: Some(profile),
-        ..Acquire::default()
-    };
-    let acquire_device = |model, request| {
-        assets.ordinary(model, request, |resources| {
-            step(
-                resources,
-                vec![1],
-                ResultDelivery::Single,
                 Control::default(),
-            )?;
-            let (profile, ids) = resources.placement().unwrap();
-            Ok((profile.to_owned(), ids.to_vec()))
-        })
+            )
+            .unwrap();
+        let state = weights
+            .prepare(Prepare {
+                devices: &[],
+                options: &(),
+            })
+            .unwrap();
+        (weights, state)
     };
-    assert_eq!(
-        acquire_device("stories/cpu-or-gpu", Acquire::default())
-            .unwrap()
-            .0,
-        "cpu"
+    let baseline = free(&registry, &first.id);
+    let lease = pressure();
+    let pressured = free(&registry, &first.id);
+    assert!(baseline > pressured);
+    drop(lease);
+    let total = first.total_bytes.unwrap();
+    let ceiling = total - total.div_ceil(5);
+    let floor = pressured + (free(&registry, &first.id) - pressured) / 2;
+    let demand = ceiling - (total - floor);
+    let opened = Opened::default();
+    let mut catalog = Catalog::default();
+    let register = |catalog: &mut Catalog, model, permit, bytes_per_device, split, generic| {
+        let mut asset = text_asset(
+            model,
+            LlamaPlacement::Gpu {
+                driver: "CUDA".into(),
+                bytes_per_device,
+                split,
+            },
+        );
+        if generic {
+            asset.description.capabilities = vec![Capability {
+                route: GENERAL,
+                session: true,
+                intent: None,
+                special: Some(SpecialCapability {
+                    name: "fixture-continuation".into(),
+                    input_schema: json!({"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"}}}),
+                    result_schema: json!({"type":"object","required":["continuation"],"properties":{"continuation":{"type":"string"}}}),
+                    chunk_schema: None,
+                }),
+            }];
+        }
+        if split.is_some() {
+            asset.source = Source::OrderedFiles(
+                (1..=3)
+                    .map(|i| {
+                        PathBuf::from(format!(
+                            "target/fixtures/stories-split-{i:05}-of-00003.gguf"
+                        ))
+                    })
+                    .collect(),
+            );
+            asset.model.tensor_split = vec![1.0, 1.0];
+            asset.context.type_k = Some(llama::KvType::F16);
+            asset.context.type_v = Some(llama::KvType::F16);
+        }
+        catalog
+            .register(Probe {
+                asset,
+                permit,
+                opened: opened.clone(),
+                generic,
+            })
+            .unwrap();
+    };
+    register(
+        &mut catalog,
+        "std/first",
+        vec![first.id.clone()],
+        vec![16 * MIB],
+        None,
+        false,
     );
+    register(
+        &mut catalog,
+        "std/second",
+        vec![second.id.clone()],
+        vec![16 * MIB],
+        None,
+        false,
+    );
+    register(
+        &mut catalog,
+        "gen/first",
+        vec![first.id.clone()],
+        vec![16 * MIB],
+        None,
+        true,
+    );
+    register(
+        &mut catalog,
+        "gen/auto",
+        ids.clone(),
+        vec![16 * MIB],
+        None,
+        true,
+    );
+    register(
+        &mut catalog,
+        "gen/pressure",
+        vec![first.id.clone()],
+        vec![demand],
+        None,
+        true,
+    );
+    register(
+        &mut catalog,
+        "gen/impossible",
+        ids.clone(),
+        vec![ceiling + 1],
+        None,
+        true,
+    );
+    register(
+        &mut catalog,
+        "std/beyond-general-limit",
+        vec![first.id.clone()],
+        vec![ceiling + 1],
+        None,
+        false,
+    );
+    register(
+        &mut catalog,
+        "gen/invalid-split",
+        ids.clone(),
+        vec![16 * MIB, ceiling + 1],
+        Some(OffloadSplit::Layer),
+        true,
+    );
+    register(
+        &mut catalog,
+        "std/layer",
+        ids.clone(),
+        vec![16 * MIB; 2],
+        Some(OffloadSplit::Layer),
+        false,
+    );
+    register(
+        &mut catalog,
+        "gen/row",
+        ids.clone(),
+        vec![16 * MIB; 2],
+        Some(OffloadSplit::Row),
+        true,
+    );
+    let held = pressure();
+    assert!(free(&registry, &second.id) > free(&registry, &first.id));
+    println!(
+        "native GPU facts: {:?} / {:?}; first free {baseline} -> {pressured}, budget floor {floor}",
+        first.physical_id, second.physical_id
+    );
+    let scheduler = builtin(catalog);
+    let gen_hold = scheduler
+        .ordinary(GENERAL, "gen/pressure", generic("external-pressure"))
+        .unwrap();
+    assert!(free(&registry, &first.id) < floor);
+    assert!(scheduler.cancel_queued("external-pressure"));
+    assert!(matches!(gen_hold.wait(), Err(Error::QueuedCancelled)));
+    let fast = scheduler
+        .ordinary(GENERAL, "gen/auto", generic("auto"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(fast["result"]["continuation"].is_string());
     assert_eq!(
-        acquire_device("stories/available-cuda", Acquire::default())
-            .unwrap()
-            .1,
+        opened.lock().unwrap().last().unwrap().1,
         std::slice::from_ref(&second.id)
     );
-    assert!(
-        matches!(acquire_device("stories/cpu-or-gpu", select("cuda")),
-        Err(Error::NoPlacement(reasons)) if matches!(reasons[0].1, Unavailable::InsufficientMemory { .. }))
-    );
-    drop(pressure_state);
-    drop(pressure);
-    let recovered = memory(registry, &first.id);
-    assert!(recovered > floor);
-    println!(
-        "{} availability after pressure release: {recovered}",
-        first.native_id
-    );
-    assert!(matches!(
-        acquire_device("stories/cpu-or-gpu", Acquire::default()),
-        Err(Error::AmbiguousPlacement)
-    ));
-    assert!(matches!(
-        acquire_device("stories/available-cuda", Acquire::default()),
-        Err(Error::AmbiguousPlacement)
-    ));
-    assert_eq!(
-        acquire_device("stories/cpu-or-gpu", select("cuda"))
+    for model in ["gen/impossible", "gen/invalid-split"] {
+        let result = scheduler
+            .ordinary(GENERAL, model, generic(model))
             .unwrap()
-            .1,
-        std::slice::from_ref(&first.id)
-    );
-
-    let ordered_parts = || {
-        Source::OrderedFiles(
-            (1..=3)
-                .map(|index| fixtures.join(format!("stories-split-{index:05}-of-00003.gguf")))
-                .collect(),
-        )
-    };
-    let target = |mode| Target::Split {
-        mode,
-        devices: cuda
+            .wait();
+        assert!(matches!(result, Err(Error::ResourceUnavailable)));
+    }
+    let recover = scheduler
+        .ordinary(GENERAL, "gen/pressure", generic("after-pressure"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !opened
+            .lock()
+            .unwrap()
             .iter()
-            .map(|device| SplitDevice {
-                id: device.id.clone(),
-                min_available_bytes: Some(16 * 1024 * 1024),
-            })
-            .collect(),
-    };
-    assets
-        .register(stories(
-            "stories/split",
-            "F32",
-            ordered_parts(),
-            vec![
-                llama_profile("layer", target(OffloadSplit::Layer), llama::KvType::F32),
-                llama_profile("row", target(OffloadSplit::Row), llama::KvType::F16),
-            ],
-        ))
+            .any(|(model, _)| model == "gen/pressure")
+    );
+    drop(held);
+    recover.wait().unwrap();
+    scheduler
+        .ordinary(
+            TEXT,
+            "std/beyond-general-limit",
+            prompt("standard-physical-limit", "Once upon a time"),
+        )
+        .unwrap()
+        .wait()
         .unwrap();
-    for profile in ["layer", "row"] {
-        assets
-            .ordinary("stories/split", select(profile), |resources| {
-                assert_eq!(
-                    resources.placement().unwrap().1,
-                    [first.id.clone(), second.id.clone()]
-                );
-                let ops = &resources.facts().unwrap().operations;
-                assert_eq!(
-                    ops.iter().find(|op| op.name == "decode").unwrap().stop,
-                    Stop::Unsupported
-                );
-                step(
-                    resources,
-                    vec![1],
-                    ResultDelivery::Single,
-                    Control::default(),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-    }
 
-    let mut bad_prepare = llama_profile("bad-context", gpu(), llama::KvType::F16);
-    bad_prepare.prepare_options = Box::new(());
-    assets
-        .register(stories(
-            "stories/bad-context",
-            "F32",
-            model_path(),
-            vec![bad_prepare],
-        ))
+    // Occupied standard slot still admits general work on the same physical GPU.
+    let before = free(&registry, &first.id);
+    scheduler
+        .open_session(
+            TEXT,
+            "standard-session",
+            "std/first",
+            prompt("std-open", "Once upon a time"),
+        )
+        .unwrap()
+        .wait()
         .unwrap();
-    let before = memory(registry, &first.id);
-    let bad_result = assets.ordinary("stories/bad-context", Acquire::default(), |_| Ok(()));
-    assert!(matches!(
-        bad_result,
-        Err(Error::Backend(NativeError::Invalid(
-            "expected llama::ContextOptions"
-        )))
-    ));
-    let released = memory(registry, &first.id);
-    assert_eq!(released, before);
-    println!("GPU prepare failure, available before/released: {before}/{released}");
-
-    let before = memory(registry, &first.id);
-    let held = assets
-        .ordinary("stories/cpu-or-gpu", select("cuda"), |resources| {
-            step(
-                resources,
-                vec![1],
-                ResultDelivery::Single,
-                Control::default(),
-            )?;
-            Ok(memory(registry, &first.id))
-        })
+    let occupied = free(&registry, &first.id);
+    assert!(occupied < before);
+    scheduler
+        .ordinary(GENERAL, "gen/first", generic("coexist-general"))
+        .unwrap()
+        .wait()
         .unwrap();
-    let released = memory(registry, &first.id);
-    assert!(held < before && released > held);
-    println!("GPU ordinary scope, available before/held/released: {before}/{held}/{released}");
 
-    for exit in ["normal", "failure", "cancel", "invalidation"] {
-        let before = memory(registry, &first.id);
-        let invalidation = StopToken::default();
-        let mut session = assets
-            .session("stories/cpu-or-gpu", select("cuda"), &invalidation)
-            .unwrap();
-        let held = memory(registry, &first.id);
-        assert!(held < before);
-        step(
-            &mut session,
-            vec![1],
-            ResultDelivery::Single,
-            Control::default(),
+    let head = scheduler
+        .ordinary(TEXT, "std/first", prompt("head", "Once upon a time"))
+        .unwrap();
+    let general = scheduler
+        .ordinary(GENERAL, "gen/first", generic("waiting-general"))
+        .unwrap();
+    let standard = scheduler
+        .ordinary(
+            TEXT,
+            "std/second",
+            prompt("waiting-standard", "Once upon a time"),
         )
         .unwrap();
-        match exit {
-            "normal" => session.release(),
-            "failure" => {
-                assert!(matches!(
-                    step(
-                        &mut session,
-                        vec![],
-                        ResultDelivery::Single,
-                        Control::default()
-                    ),
-                    Err(Error::Backend(NativeError::Invalid(_)))
-                ));
-            }
-            "cancel" => {
-                let cancellation = StopToken::default();
-                cancellation.request();
-                assert!(matches!(
-                    step(
-                        &mut session,
-                        vec![1],
-                        ResultDelivery::Single,
-                        Control {
-                            stop: Some(&cancellation),
-                            observer: None
-                        }
-                    ),
-                    Err(Error::Backend(NativeError::Stopped))
-                ));
-            }
-            "invalidation" => {
-                invalidation.request();
-                session.release();
-            }
-            _ => unreachable!(),
+    assert!(scheduler.cancel_queued("head"));
+    assert!(matches!(head.wait(), Err(Error::QueuedCancelled)));
+    standard.wait().unwrap();
+    general.wait().unwrap();
+    let opened_so_far = opened.lock().unwrap();
+    let tail = &opened_so_far[opened_so_far.len() - 2..];
+    assert_eq!(
+        (tail[0].0.as_str(), tail[1].0.as_str()),
+        ("std/second", "gen/first")
+    );
+    drop(opened_so_far);
+    assert!(!scheduler.cancel_queued("std-open"));
+    scheduler.release_session("standard-session");
+
+    let general_before = wait_free(&registry, &first.id, occupied);
+    scheduler
+        .open_session(GENERAL, "general-session", "gen/first", generic("gen-open"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let general_resident = free(&registry, &first.id);
+    assert!(general_resident < general_before);
+    scheduler
+        .ordinary(
+            TEXT,
+            "std/first",
+            prompt("coexist-standard", "Once upon a time"),
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+    scheduler.release_session("general-session");
+    let general_released = wait_free(&registry, &first.id, general_resident);
+
+    scheduler
+        .ordinary(TEXT, "std/layer", prompt("layer", "Once upon a time"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    scheduler
+        .ordinary(GENERAL, "gen/row", generic("row"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let events = opened.lock().unwrap();
+    assert_eq!(events[events.len() - 2].1, ids);
+    assert_eq!(events[events.len() - 1].1, ids);
+    drop(events);
+
+    gpu_exit_paths(&scheduler, &registry, &first.id);
+    scheduler.shutdown();
+    let released = free(&registry, &first.id);
+    assert!(released > general_resident);
+    println!(
+        "native GPU lease: ordinary baseline {before}, standard session {occupied}, general session {general_resident}, general close {general_released}, shutdown {released}"
+    );
+}
+
+fn wait_free(registry: &Registry, device: &DeviceId, previous: u64) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = free(registry, device);
+        if now > previous {
+            return now;
         }
-        assert!(session.placement().is_none());
-        let released = memory(registry, &first.id);
-        println!("GPU lease {exit}, available before/held/released: {before}/{held}/{released}");
-        assert!(released > held);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native allocation did not release"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn pause_stream(id: &str) -> (Request, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, witness) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(Some(gate));
+    let mut request = prompt(id, "Once upon a time");
+    request.emit = Some(Arc::new(move |_| {
+        if let Some(gate) = gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(12)).unwrap();
+        }
+        Ok(())
+    }));
+    (request, witness, release)
+}
+
+fn gpu_exit_paths(scheduler: &Scheduler, registry: &Registry, device: &DeviceId) {
+    let (request, entered, release) = pause_stream("active-stop");
+    let job = scheduler.ordinary(STREAM, "std/first", request).unwrap();
+    entered.recv_timeout(Duration::from_secs(12)).unwrap();
+    let held = free(registry, device);
+    // The first context still owns its GPU resources while the other executes.
+    scheduler
+        .ordinary(TEXT, "std/second", prompt("parallel", "Once upon a time"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!scheduler.cancel_queued("active-stop"));
+    scheduler.stop_message("active-stop");
+    release.send(()).unwrap();
+    assert!(matches!(job.wait(), Err(Error::Stopped)));
+    let after = free(registry, device);
+    assert!(after > held);
+    println!("ordinary stop: {held} -> {after}");
+
+    for invalidated in [false, true] {
+        let mut opening = prompt("stream-open-gpu", "Once upon a time");
+        opening.emit = Some(Arc::new(|_| Ok(())));
+        scheduler
+            .open_session(STREAM, "gpu-exit", "std/first", opening)
+            .unwrap()
+            .wait()
+            .unwrap();
+        let held = free(registry, device);
+        let result = if invalidated {
+            let (request, entered, release) = pause_stream("session-active");
+            let job = scheduler.call_session("gpu-exit", request).unwrap();
+            entered.recv_timeout(Duration::from_secs(12)).unwrap();
+            scheduler.release_session("gpu-exit");
+            release.send(()).unwrap();
+            job.wait()
+        } else {
+            let mut request = prompt("session-failure", " A girl");
+            request.emit = Some(Arc::new(|_| Err(Error::InvalidInput("consumer failed"))));
+            scheduler.call_session("gpu-exit", request).unwrap().wait()
+        };
+        assert!(if invalidated {
+            matches!(result, Err(Error::Stopped))
+        } else {
+            matches!(result, Err(Error::ContextUnavailable(Some(_))))
+        });
+        let released = free(registry, device);
+        assert!(released > held);
+        println!(
+            "session {}: {held} -> {released}",
+            if invalidated {
+                "invalidation"
+            } else {
+                "mutated failure"
+            }
+        );
+    }
+}
+
+fn qwen_context() {
+    let mut catalog = Catalog::default();
+    let mut asset = text_asset("qwen/0.5b-q4", host());
+    asset.description.revision = "Qwen2.5-0.5B-Instruct".into();
+    asset.description.weight_precision = "Q4_K_M".into();
+    asset.source = file("qwen2.5-0.5b-instruct-q4_k_m.gguf");
+    asset.template = TextTemplate::ChatMl;
+    asset.context.n_ctx = Some(512);
+    asset.max_output_tokens = 12;
+    catalog.register(asset).unwrap();
+    let scheduler = builtin(catalog);
+    let model = "qwen/0.5b-q4";
+    let followup =
+        "What is the secret word? Reply with only the secret word. If unknown, reply UNKNOWN.";
+    for secret in ["mango", "violet"] {
+        scheduler
+            .open_session(
+                TEXT,
+                secret,
+                model,
+                prompt(
+                    &format!("{secret}-open"),
+                    &format!("Remember this secret word: {secret}. Reply with OK only."),
+                ),
+            )
+            .unwrap()
+            .wait()
+            .unwrap();
+        let answer = scheduler
+            .call_session(secret, prompt(&format!("{secret}-call"), followup))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let independent = scheduler
+            .ordinary(TEXT, model, prompt(&format!("{secret}-ordinary"), followup))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let continued = answer["text"].as_str().unwrap().trim().to_lowercase();
+        let fresh = independent["text"].as_str().unwrap().trim().to_lowercase();
+        println!("Qwen native continuation for {secret}: {continued:?}; independent: {fresh:?}");
+        assert!(continued.contains(secret));
+        assert!(!fresh.contains(secret));
+        scheduler.release_session(secret);
+    }
+    scheduler.shutdown();
 }

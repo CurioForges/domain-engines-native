@@ -103,6 +103,8 @@ pub struct Device {
     pub name: String,
     pub kind: DeviceKind,
     pub selection: DeviceUse,
+    /// Native physical identity shared by adapters targeting the same device.
+    pub physical_id: Option<String>,
     pub total_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
 }
@@ -386,12 +388,23 @@ impl Registry {
     /// The native directories must still contain the original, trusted DLLs
     /// built from the pinned headers. Loading a DLL runs its initialization.
     pub unsafe fn with_builtins() -> Result<Self> {
-        let root = Path::new(env!("ATELIER_NATIVE_BUILD"));
         let mut registry = Self::default();
-        registry.register(unsafe { llama::Llama::open(&root.join("llama/bin")) }?)?;
-        registry.register(unsafe { whisper::Whisper::open(&root.join("whisper/bin")) }?)?;
-        registry.register(iree::Iree::new()?)?;
+        for id in ["llama.cpp", "whisper.cpp", "iree"] {
+            unsafe { registry.open_builtin(id)? };
+        }
         Ok(registry)
+    }
+
+    unsafe fn open_builtin(&mut self, id: &str) -> Result<()> {
+        let root = Path::new(env!("ATELIER_NATIVE_BUILD"));
+        match id {
+            "llama.cpp" => self.register(unsafe { llama::Llama::open(&root.join("llama/bin")) }?),
+            "whisper.cpp" => {
+                self.register(unsafe { whisper::Whisper::open(&root.join("whisper/bin")) }?)
+            }
+            "iree" => self.register(iree::Iree::new()?),
+            _ => Err(Error::Unsupported("native backend")),
+        }
     }
 
     pub fn register(&mut self, backend: impl Backend + 'static) -> Result<()> {
