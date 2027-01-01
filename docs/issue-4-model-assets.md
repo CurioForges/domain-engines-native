@@ -1,69 +1,69 @@
-# 模块二 · 模型资产与资源调度
+# 模块二 · 模型资产、调度与原生上下文
 
-对应 [工单 #4](https://github.com/CurioForges/domain-engines-native/issues/4) 和 [草稿 PR #9](https://github.com/CurioForges/domain-engines-native/pull/9)。使用 #3 验收基线 `58b1ebc78d08a9ebea0ad955948484d819b591b9` 的 Windows Rust 原生后端。
+对应 [工单 #4](https://github.com/CurioForges/domain-engines-native/issues/4) 和 [草稿 PR #9](https://github.com/CurioForges/domain-engines-native/pull/9)。实现消费 #3 验收基线 `58b1ebc78d08a9ebea0ad955948484d819b591b9` 的原生适配契约。业务输入和会话边界以 [已审定的 #5 契约](issue-5-contract-review.md) 为准。
 
-通过下述验收的实现提交为 [`ac463f71139b5fdf67568368dc59c3bfcaf06628`](https://github.com/CurioForges/domain-engines-native/commit/ac463f71139b5fdf67568368dc59c3bfcaf06628)。
+本报告验收实现提交 `3d8919f744b9da620e4929e9ce72d4821ca1541d`。
 
 ## 开发接口
 
-- 用 `Scheduler::new(Registry)` 创建目录和调度入口。资产所有方通过 `register` 提供稳定 `model`、权重修订和存储精度、后端、原生文件/有序分片/字节来源、操作及可用方案。可独立选取的权重或量化版本各有自己的 `model`。部署应为每个标识保留其对应修订的实际权重。重复标识、未知标识、后端不支持的格式或操作均有明确错误。
-- `describe(model)` 提供标识、权重修订、存储精度和操作参数描述。资产位置、设备方案和原生装载选项留在资产配置中。租用后的 `Resources::facts()` 提供模型实际支持的原生操作、停止能力及模型事实，`placement()` 返回选中的方案和设备。模型参数保留原生 Rust 类型，例如 `llama::ContextOptions` 和 `whisper::Input` 中的 `FullOptions`。
-- 每次新租用读取一次后端设备与可用内存。单设备方案按设备类别或后端当前选择符匹配，跨卡方案按资产授权的有序设备组检查逐卡预算。设备选择符来自同一后端的当前原生设备枚举。提供字节门槛时分别报告事实未知和容量不足，未提供门槛时由原生装载及分配决定可行性。显式指定方案时只评估该方案。由硬件事实排除其他候选后可自动选取唯一候选，同时符合的候选交由调用方明确选择。原生装载或准备失败直接返回该错误。
-- 调度依次取得权重、词表或 VM module，再取得原生 context、decoder state 或 HAL session。llama.cpp 和 Whisper 的设备选在装载阶段，IREE 的设备传到准备阶段。失败、取消或后续阶段停止会释放此前取得的句柄。资源预算是装载前的现场读数，最终分配由原生库完成。
-- 普通调用使用 `Scheduler::ordinary` 的执行闭包，范围结束时释放模块持有的资源。会话调用使用 `Scheduler::session`，由未来的会话权威持有租用，并把失效信号转为随租用传入的 `StopToken`。信号可跨线程通知在途调用，拥有线程通过 `release()` 或析构回收空闲租用。一次执行返回失败或停止后，其原生执行状态和权重租用一并释放。拥有原生缓冲区的输出仍按其句柄寿命持有必要资源。
-- 两种资源持有方式都通过 `Resources::execute` 使用 `ResultDelivery::Single` 或 `Stream`。单次返回原生结果，流式通过同步观察器交付 Whisper 的原生 segment 或 llama.cpp 的调用方逐步执行结果。流式能力按操作自描述，IREE 同步调用、llama.cpp 的 tokenize 等单次操作会拒绝流式请求。原生可中止操作接收停止信号。其他操作在阶段或调用边界检查信号，已经进入原生的同步调用返回后释放。
+- 部署用 `Catalog::register` 安装资产。每个资产拥有标识、修订、存储精度、实际业务能力、模型原生参数、业务数据转换和分阶段资源计划。独立权重或量化版本使用独立标识。`Scheduler::catalog()` 提供同一份资产描述，通用特殊能力携带业务输入、结果和增量 schema。
+- 进程用同一个 `Scheduler` 承接标准和通用路由，使两类任务使用同一等候队列和同一分配门。
+- 处理器向 `Scheduler::ordinary` 或 `open_session` 提供从注册得出的业务路由、资产标识、原消息 ID、业务数据和流式消费者。会话将原生权威身份传给 `open_session`，并用 `call_session` 提交后续新增数据。模型与交付方式沿用开启时的绑定。资产存储、推理参数及设备计划在部署侧提供。
+- 普通请求和会话开启在等待队列竞争资源。标准优先，只影响排队。同优先级按到达顺序分配，队首等待时后续不得插队。已有原生上下文的续调用在该会话拥有线程按入队顺序执行。专用 `cancel_queued(message_id)` 只撤销仍在等待的消息。上游权威取消使用 `stop_message`，关闭或失效使用 `release_session`。
+- 每次处理队首时从后端刷新设备事实。GGML 从固定 C ABI 的 device properties 读取物理 PCI 标识和实际容量。标准租用在共享状态中占用对应 GPU 的一个标准位，未关闭的有效会话也保有其标准位。通用任务可与标准任务共存。通用逐卡使用 `floor(0.8 * total) - used` 作为新增容量上限，包括空卡。多个可行候选按真实剩余量比较，并列按稳定物理设备顺序。跨卡按资产支持的分组逐卡判定。
+- 分配阶段串行，资产在拥有线程依次完成原生装载和执行资源准备，确认资源由原生句柄实际持有后才开放下一次分配。已有分配的实时占用进入下一次后端观测，标准位只记录标准租用关系。适配器须在分配阶段取得其计划需要的 GPU 资源。各任务的原生执行可并行，原生上下文留在创建线程。
+- 普通结果交付前释放模块持有的权重和计算资源。仅有效未关闭会话保有原生计算状态。未改变原生状态的错误后可以继续。上下文容量不足明确报告。状态已改变且不再可靠时释放并向原续调报告上下文不可用。会话关闭/失效通知触发安全停止与资源回收。`shutdown` 等待原生安全退出。
 
-最小入口和测试资产定义见 [Windows 实测用例](../tests/windows_assets.rs)。
+## 原生能力
 
-## 后端能力范围
-
-| 后端 | 当前模块使用的能力 |
+| 后端 | 本次使用与边界 |
 | --- | --- |
-| llama.cpp | 原生 CPU、单 GPU offload、显式 GGUF 文件分片和 GPU Layer/Row 分片。权重精度来自 GGUF，兼容的 K/V 精度随原生 context 参数传入。Row 按原生 split buffer 的设备顺序布置，设备列表为原生登记表前缀时须提供逐卡权重。输入层和不适合 GPU 缓冲区的张量可由原生运行时放在 CPU。原生 decode 停止限 CPU。 |
-| Whisper | CPU 权重/decoder state 和单次/原生 segment 流式，权重类型来自模型。模块二的 GPU 方案明确报错，因为现有原生契约无法确认 GPU 初始化失败时是否转到了 CPU。原生模型装载无停止/进度接口，多 GPU 分片和运行时权重精度切换不可用。 |
-| IREE | 先装载 VM module，再用显式 HAL URI 创建执行资源。运行精度由 VMFB 决定。HAL 设备显存容量和可用量未知。runtime 权重分片、动态权重精度转换、原生流式和原生停止不可用。 |
+| llama.cpp | 文本资产完成业务提示、UTF-8 C4 文本、模型模板和原生位置接续。使用固定 GGUF、CPU、单 GPU、双 GPU Layer/Row 计划及 F32/F16 K/V。流式交付真实 token 组成的 UTF-8 文本增量。GPU decode 在调用边界响应停止，CPU 能使用后端停机回调。 |
+| Whisper | 资产将正式 C4 的访问路径交给文件 API，解析原生适配所需的 16 kHz 单声道 PCM16 WAV。任务提示词作为原生转录提示，交付文本或实际片段。当前公开资产采用 CPU 权重与 decoder state，无会话接续能力。严格 GPU 部署仍受已验收适配的回退可见性限制。 |
+| IREE | #3 原生 VMFB/HAL 接口保留。当前模块无已绑定的公开 IREE 业务资产。通用 GPU 分配需要物理标识、容量和实际剩余量，现行 IREE HAL 枚举未提供完整事实。 |
 
-三个适配器均以现有原生装载、句柄析构和分阶段操作取得及归还权重资源，未提供独立的热迁移或局部权重上传/下载操作。现有 IREE HAL 数据缓冲区传输保留原生语义。多候选优先级、资源紧张时的排序、跨租用权重驻留和缓存策略待业主定案。每个租用目前仅管理自身原生引用的存续。
+独立权重热迁移、原生局部权重上传和下载、通用运行期精度转换受现有后端边界限制。标准媒体和全模态契约的无资产能力、以及通用特例 schema，按真实资产公布。验收中的通用测试能力使用真实 llama.cpp 计算和明确的测试业务格式。
 
-## Windows 复现命令
+## Windows 命令与环境
 
-原生库、基础 fixture、三文件 GGUF 分片与 Vulkan VMFB 的准备命令见 [README](../README.md)。从同一个 F32 GGUF 制作独立的量化变体，保留形状不适合 Q4 块量化的张量为 F16。下列步骤在 x64 Visual Studio Developer PowerShell 中执行，并按本机配置设置 `LIBCLANG_PATH`。
+Windows 11 26H2 x86_64（26300.10251），Core i5-13600K，双 NVIDIA RTX 2000 Ada（PCI `0000:01:00.0` 与 `0000:06:00.0`，各 16,380 MiB，驱动 621.47）。Rust/Cargo 1.97.1，libclang 18.1.1。使用 README 固定的 #3 原生构建及 fixture，CUDA DLL 由 CUDA 13.2 构建。
+
+除 README 中的 GGUF、三文件分片和 Whisper 测试文件外，使用以下两个量化资产。Qwen 下载内容为 491,400,032 字节，SHA-256 为 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`。
 
 ```powershell
 cmake --build target/fixture-tools/llama --target llama-quantize --parallel 6
 ./target/fixture-tools/llama/bin/llama-quantize.exe --token-embedding-type q4_0 --output-tensor-type q4_0 target/fixtures/stories260K.gguf target/fixtures/stories260K-q4_0.gguf F16
+curl.exe -fL https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf -o target/fixtures/qwen2.5-0.5b-instruct-q4_k_m.gguf
 
 cargo fmt --all -- --check
 cargo clippy --locked --offline --all-targets -- -D warnings
 cargo test --locked --offline
 
-Remove-Item Env:ATELIER_NATIVE_BUILD, Env:ATELIER_TEST_GPU -ErrorAction SilentlyContinue
+$env:ATELIER_TEST_QWEN = '1'
+Remove-Item Env:ATELIER_NATIVE_BUILD,Env:ATELIER_TEST_GPU -ErrorAction SilentlyContinue
 cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
-$env:ATELIER_TEST_EXTENDED = '1'
-cargo test --release --locked --offline --test windows_native -- --ignored --nocapture
 
 $env:ATELIER_NATIVE_BUILD = (Resolve-Path target/native/accelerated).Path
 $env:ATELIER_TEST_GPU = '1'
 cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
-cargo test --release --locked --offline --test windows_native -- --ignored --nocapture
 ```
 
-GPU 用例使用两张 CUDA 卡检查跨卡路径，并借助已验收的 Whisper 原生入口在指定显卡上施加真实显存占用。Vulkan 用例使用同机枚举出的 HAL 设备。测试记录实际字节和原生权重缓冲区，资源数值随机器当前负载变化。
+测试通过 `Scheduler` 的提交、续调、取消和关闭入口运行。压力由独立 Whisper 原生权重和 state 实际占用 GPU。80% 边界用资产需求与实际读数连同逐卡匹配共同判定。Qwen 两组会话验证后续只提交新增问题，独立普通调用验证上下文隔离。
 
-## 本地验收结果
+## 实测结果
 
-Windows 11 26H2 x86_64（26300.10251），Core i5-13600K、双 NVIDIA RTX 2000 Ada Generation（每张 16,380 MiB，驱动 621.47）和 Intel UHD Graphics 770。Rust/Cargo 1.97.1，libclang 18.1.1。复用 #3 已验收的 MSVC 19.50.35721、Windows SDK 10.0.26100.0 构建产物，CUDA 13.2 Ada 与 Vulkan 配置及固定上游提交与 README 一致。
-
-| 本地检查 | 结果 |
+| 检查 | 本轮结果 |
 | --- | --- |
-| 格式、Clippy、默认 Cargo 测试、`git diff --check` | 全部通过。默认 Cargo 测试依约跳过两个原生测试，均已单独运行。 |
-| 模块二 CPU Release | 1/1 通过，1.84 秒。日志 `target/test-assets-cpu.log`。 |
-| 模块二 CUDA/Vulkan Release | 1/1 通过，2.54 秒。日志 `target/test-assets-gpu.log`。 |
-| #3 对内契约回归，CPU 和 CUDA/Vulkan 各启用扩展用例 | 两轮分别 1/1 通过，2.41 秒和 3.67 秒。日志 `target/test-assets-native-cpu.log` 和 `target/test-assets-native-gpu.log`。 |
+| 格式、Clippy、默认 Cargo 测试、Git diff 检查 | 通过。默认测试按约定跳过需原生权重和 DLL 的测试，模块二采用下列 Release 测试显式执行。 |
+| Windows CPU 及 Qwen Release | 1/1 通过，3.88 秒。日志 `target/issue-4-current-cpu.log`。 |
+| Windows 双 CUDA 及 Qwen Release | 1/1 通过，5.65 秒。日志 `target/issue-4-current-gpu.log`。 |
+| 已审定 #5 注册草案 | 固定 v0.1.1 编译器离线检查 29 条注册和 101 组 schema/示例，通过。单 schema 最大 1,954 字节，注册数组 94,158 字节。本地命令 `& ./target/issue-5-contract-review/check.exe`，日志 `target/issue-5-contract-review/result.log`。离线检查复用固定提交的注册编译器与 C4 逻辑路径校验，未创建正式对象或注册域。 |
 
-- 资产及参数映射。相同修订的两个模型标识分别装载 F32 和 F16/Q4_0 GGUF，原生权重占用报告 1,171,200 和 492,800 字节。原生日志确认 F32、F16 K/V 类型。验证重复与缺失标识、资产操作子集、CPU 和 IREE HAL 参数与输出的原生透传。
-- 实时资源决策。CUDA0 可用量由 16,014,901,248 降至 15,786,311,680 字节，门槛为 15,900,606,464 字节。受压时，同一模型的 CPU/GPU 方案选 CPU，仅限 GPU 的请求选 CUDA1，显式 CUDA0 请求报告资源不足。占用释放后 CUDA0 可用量恢复至 16,014,901,248 字节，多可行候选返回歧义，显式 CUDA0 请求已可运行。IREE 需要定量内存事实的方案报告未知，显式 Vulkan HAL 方案在 Intel UHD 770 上成功执行。
-- 跨卡和分阶段装载。使用三文件 GGUF 分片完成 Layer 和 Row 推理调用。Layer 日志记录 CUDA0 和 CUDA1 权重缓冲区分别为 0.52 和 0.47 MiB。Row 日志记录原生 `CUDA1_Split` 权重缓冲区 0.50 MiB。验证 llama.cpp 装载阶段取消、Whisper 权重后建立 decoder state、IREE VM module 后建立 HAL session。CUDA context 准备失败后显存回到失败前读数 16,012,804,096 字节。
-- 执行与回收。覆盖普通/会话和单次/流式四组合，包括 Whisper 原生 segment、llama.cpp 逐步输出、IREE 拒绝流式、会话执行失败和 Whisper 回调中跨线程失效。CUDA 普通闭包结束以及会话正常关闭、失败、取消、失效四条路径均观察到可用量 16,012,804,096 → 16,008,609,792 → 16,012,804,096 字节。
+- **资源判定。** CUDA0 真实可用量从 16,014,901,248 降至 15,786,311,680 字节，测试配置的可用量分界为 15,900,606,464 字节。受压时通用自动方案实际在 CUDA1 装载，指定该约束的需求留在等待队列，可凭原消息 ID 取消。再次提交的同一需求在外部资源释放后自行获准。单卡和跨卡均拒绝超过 80% 的通用需求，标准路径可接受同样的容量需求。容量需求以资产测试配置施加，实际 GGUF 权重远小于此边界。
+- **跨卡和阶段。** 三文件 GGUF 经原生权重装载后创建执行 context。Layer 权重缓冲 CUDA0 为 0.52 MiB、CUDA1 为 0.47 MiB。Row 使用原生 `CUDA1_Split` 0.50 MiB，并使用已指定的 F16 K/V。Whisper 测试实际装载权重和 decoder state，单次与转录流的片段对应。
+- **顺序和共存。** 标准会话占位时，同卡可运行通用任务，反向共存也通过。标准占位导致的队首等待阻挡后续任务，取消队首后先分配标准、再分配通用。首卡的原生请求仍在交付增量时，第二张卡完成了另一普通请求。执行中的消息无法通过排队取消撤销。
+- **会话与回收。** 两套 Qwen 上下文仅传新增输入时分别返回 `mango`、`violet`，独立普通调用均返回 `UNKNOWN`。未修改原生状态的输入错误和容量不足后仍可续调。已执行原生变更后的交付失败会释放上下文。普通停止、会话修改后失败和在途失效三条 GPU 路径观察到可用显存从 15,993,929,728 回升到 16,008,609,792 字节。正常关闭通用会话后，此次读数从 15,998,124,032 回到 16,012,804,096 字节。测试进程退出后，`nvidia-smi` 的两张卡读数均回到运行前的 16,109 MiB 可用。过程内不同阶段的少量全局显存差值未归因给某个原生库。
 
-未执行项包括其他操作系统、三个及以上 GPU 的拓扑、F32/F16 以外的 K/V 组合、GGML 的 CPU/CUDA 之外的驱动、IREE 同步调用期间收到取消的回收时序，以及长时间并发或性能评测。独立权重热迁移、Whisper 强制 GPU、IREE 原生流式和在途原生停止受上述后端能力限制。内核实际会话通知与公开处理器交付属于后续 #5。
+## 未执行项
+
+#5 真实内核注册、活动目录传输、正式 C4 挂载、内核会话通知和内核终态竞态接入留在 #5。测试向 #4 提供会话与消息身份，以及本地可访问的 C4 业务对象 fixture。此次未进行 Linux、macOS、三个及以上 GPU、CUDA 之外的加速后端、IREE 业务能力、其他 K/V 组合及性能测试。已验收依赖算法和性能不属于本次验证。
