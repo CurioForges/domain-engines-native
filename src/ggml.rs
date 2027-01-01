@@ -1,0 +1,152 @@
+use crate::{Device, DeviceId, DeviceKind, DeviceUse, Error, Result};
+use libloading::Library;
+use libloading::os::windows::{
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library as WindowsLibrary,
+};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    path::Path,
+};
+
+pub(crate) type RawDevice = *mut c_void;
+
+pub(crate) fn open_dll(directory: &Path, name: &str) -> Result<Library> {
+    let path = directory.join(name).canonicalize()?;
+    // All callers use a pinned native build directory. The flags give Windows
+    // the absolute directory of this DLL when it resolves that DLL's imports.
+    unsafe {
+        WindowsLibrary::load_with_flags(
+            &path,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    }
+    .map(Library::from)
+    .map_err(|err| Error::native("LoadLibraryExW", None, format!("{}: {err}", path.display())))
+}
+
+pub(crate) struct Ggml {
+    registries: Library,
+    base: Library,
+}
+
+impl Ggml {
+    pub fn open(directory: &Path, engine: &str) -> Result<Self> {
+        Ok(Self {
+            registries: open_dll(directory, &format!("atelier-{engine}-ggml.dll"))?,
+            base: open_dll(directory, &format!("atelier-{engine}-ggml-base.dll"))?,
+        })
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let name = symbol::<unsafe extern "C" fn(RawDevice) -> *const c_char>(
+            &self.base,
+            b"ggml_backend_dev_name\0",
+        )?;
+        let description = symbol::<unsafe extern "C" fn(RawDevice) -> *const c_char>(
+            &self.base,
+            b"ggml_backend_dev_description\0",
+        )?;
+        let memory = symbol::<unsafe extern "C" fn(RawDevice, *mut usize, *mut usize)>(
+            &self.base,
+            b"ggml_backend_dev_memory\0",
+        )?;
+        let registry = symbol::<unsafe extern "C" fn(RawDevice) -> *mut c_void>(
+            &self.base,
+            b"ggml_backend_dev_backend_reg\0",
+        )?;
+        let registry_name = symbol::<unsafe extern "C" fn(*mut c_void) -> *const c_char>(
+            &self.base,
+            b"ggml_backend_reg_name\0",
+        )?;
+        Ok(self
+            .raw_devices()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, (raw, kind))| {
+                let (mut free, mut total) = (0, 0);
+                // Pointers belong to the live GGML registry; strings are copied.
+                let (native_id, name, driver) = unsafe {
+                    memory(raw, &mut free, &mut total);
+                    (
+                        native_string(name(raw)),
+                        native_string(description(raw)),
+                        native_string(registry_name(registry(raw))),
+                    )
+                };
+                let selection = match kind {
+                    DeviceKind::Cpu => DeviceUse::Host,
+                    DeviceKind::Gpu | DeviceKind::IntegratedGpu => DeviceUse::Offload,
+                    _ => DeviceUse::ReportedOnly,
+                };
+                Device {
+                    id: DeviceId(index.to_string()),
+                    native_id,
+                    name,
+                    driver,
+                    kind,
+                    selection,
+                    total_bytes: (total != 0).then_some(total as u64),
+                    available_bytes: (total != 0).then_some(free as u64),
+                }
+            })
+            .collect())
+    }
+
+    pub fn raw_devices(&self) -> Result<Vec<(RawDevice, DeviceKind)>> {
+        let count = symbol::<unsafe extern "C" fn() -> usize>(
+            &self.registries,
+            b"ggml_backend_dev_count\0",
+        )?;
+        let get = symbol::<unsafe extern "C" fn(usize) -> RawDevice>(
+            &self.registries,
+            b"ggml_backend_dev_get\0",
+        )?;
+        let kind = symbol::<unsafe extern "C" fn(RawDevice) -> u32>(
+            &self.base,
+            b"ggml_backend_dev_type\0",
+        )?;
+        // Enumeration does not register or unload any backends.
+        Ok(unsafe {
+            (0..count())
+                .map(|index| {
+                    let device = get(index);
+                    let kind = match kind(device) {
+                        0 => DeviceKind::Cpu,
+                        1 => DeviceKind::Gpu,
+                        2 => DeviceKind::IntegratedGpu,
+                        3 => DeviceKind::Accelerator,
+                        _ => DeviceKind::Unknown,
+                    };
+                    (device, kind)
+                })
+                .collect()
+        })
+    }
+}
+
+pub(crate) fn select_device(
+    devices: &[(RawDevice, DeviceKind)],
+    id: &DeviceId,
+) -> Result<(RawDevice, DeviceKind)> {
+    id.0.parse::<usize>()
+        .ok()
+        .and_then(|index| devices.get(index))
+        .copied()
+        .ok_or(Error::Invalid("GGML device selector"))
+}
+
+fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
+    // Each call site specifies the signature from the pinned GGML C headers.
+    unsafe { library.get::<T>(name) }
+        .map(|symbol| *symbol)
+        .map_err(|error| Error::native("GetProcAddress", None, error.to_string()))
+}
+
+pub(crate) unsafe fn native_string(pointer: *const c_char) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .into_owned()
+}
