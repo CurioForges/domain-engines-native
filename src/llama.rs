@@ -1,8 +1,8 @@
 //! llama.cpp GGUF model, context, token and batch operations.
 use crate::{
     Artifact, ArtifactKind, Backend, Callback, Control, Delivery, Description, DeviceKind, Error,
-    Event, Execution, Inventory, Load, Loaded, LoadedFacts, NativeOutput, OffloadSplit, Operation,
-    Placement, Prepare, Progress, Result, Selection, Stop,
+    Event, Execution, GpuOffload, Inventory, Load, Loaded, LoadedFacts, NativeOutput, OffloadSplit,
+    Operation, Placement, Prepare, Progress, Result, Selection, Stop,
     ggml::{Ggml, open_dll, select_device},
     native_path, options,
 };
@@ -98,6 +98,7 @@ static DESCRIPTION: Description = Description {
     precision: "Weights retain GGUF storage types; ContextOptions selects K/V storage types (model/device dependent).",
     sharding: "Explicit GGUF file splits; selectable GPU layer/row split, main GPU and tensor_split weights; GPU capability depends on loaded GGML devices.",
     offload_splits: &[OffloadSplit::Layer, OffloadSplit::Row],
+    offload_may_fallback_to_host: false,
     load_progress: Progress::Fraction,
     load_stop: Stop::Native,
     operations: OPERATIONS,
@@ -133,14 +134,14 @@ impl Llama {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitMode {
     None,
     Layer,
     Row,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ModelOptions {
     pub n_gpu_layers: Option<i32>,
     pub split_mode: Option<SplitMode>,
@@ -226,13 +227,75 @@ impl Backend for Llama {
         })
     }
 
+    fn load_selected(
+        &self,
+        request: Load<'_>,
+        offload: Option<GpuOffload>,
+        mut control: Control<'_>,
+    ) -> Result<Box<dyn Loaded>> {
+        let options = options::<ModelOptions>(request.options, "expected llama::ModelOptions")?;
+        if options.vocab_only == Some(true) {
+            control.stop = None;
+        }
+        let Some(offload) = offload else {
+            return self.load_native(request, options, control);
+        };
+        if options.vocab_only == Some(true) || options.n_gpu_layers.is_some_and(|n| n <= 0) {
+            return Err(Error::Unsupported(
+                "GPU placement requires llama.cpp weight offload",
+            ));
+        }
+        let mode = match offload {
+            GpuOffload::Single => SplitMode::None,
+            GpuOffload::Split(OffloadSplit::Layer) => SplitMode::Layer,
+            GpuOffload::Split(OffloadSplit::Row) => SplitMode::Row,
+        };
+        if options.split_mode.is_some_and(|native| native != mode) {
+            return Err(Error::Invalid(
+                "llama.cpp split_mode conflicts with scheduled placement",
+            ));
+        }
+        if mode == SplitMode::Row {
+            let _guard = NATIVE.read().unwrap();
+            self.0
+                .ggml
+                .require_row_split(request.devices, !options.tensor_split.is_empty())?;
+        }
+        if mode != SplitMode::None
+            && options
+                .tensor_split
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight <= 0.0)
+        {
+            return Err(Error::Invalid(
+                "scheduled split weights must be positive and finite",
+            ));
+        }
+        let options = ModelOptions {
+            split_mode: Some(mode),
+            ..options.clone()
+        };
+        self.load_native(request, &options, control)
+    }
+
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {
+        let opts = options::<ModelOptions>(request.options, "expected llama::ModelOptions")?;
+        self.load_native(request, opts, control)
+    }
+}
+
+impl Llama {
+    fn load_native(
+        &self,
+        request: Load<'_>,
+        opts: &ModelOptions,
+        control: Control<'_>,
+    ) -> Result<Box<dyn Loaded>> {
         control.before_call(
             DESCRIPTION.load_stop,
             DESCRIPTION.load_progress,
             Delivery::Single,
         )?;
-        let opts = options::<ModelOptions>(request.options, "expected llama::ModelOptions")?;
         let runtime = self.0;
         let _guard = NATIVE.write().unwrap();
         let api = &runtime.api;
@@ -529,6 +592,16 @@ impl Drop for Context {
 }
 
 impl Execution for Context {
+    fn operation(&self, input: &dyn Any) -> Result<&'static str> {
+        Ok(match options::<Input>(input, "expected llama::Input")? {
+            Input::Tokenize { .. } => "tokenize",
+            Input::TokenPiece { .. } => "token_to_piece",
+            Input::Batch { encode: true, .. } => "encode",
+            Input::Batch { encode: false, .. } => "decode",
+            Input::ClearMemory { .. } => "memory_clear",
+        })
+    }
+
     fn execute(&mut self, input: &dyn Any, control: Control<'_>) -> Result<NativeOutput> {
         let input = options::<Input>(input, "expected llama::Input")?;
         let stop = match input {

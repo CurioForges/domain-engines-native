@@ -49,6 +49,7 @@ static DESCRIPTION: Description = Description {
     precision: "Executable precision and input/output types are compiled into the VMFB. No runtime weight or precision override.",
     sharding: "No runtime weight sharding or multi-device session in this adapter.",
     offload_splits: &[],
+    offload_may_fallback_to_host: false,
     load_progress: Progress::Unsupported,
     load_stop: Stop::Unsupported,
     operations: OPERATIONS,
@@ -240,6 +241,7 @@ impl Iree {
                     name: unsafe { copy_string(info.name) },
                     kind,
                     selection: DeviceUse::Execution,
+                    physical_id: None,
                     total_bytes: None,
                     available_bytes: None,
                 })
@@ -465,6 +467,11 @@ impl Drop for Invocation {
 }
 
 impl Execution for Context {
+    fn operation(&self, input: &dyn Any) -> Result<&'static str> {
+        options::<Call>(input, "expected iree::Call")?;
+        Ok("invoke")
+    }
+
     fn execute(&mut self, input: &dyn Any, control: Control<'_>) -> Result<NativeOutput> {
         control.before_call(Stop::Unsupported, Progress::Unsupported, Delivery::Single)?;
         let call = options::<Call>(input, "expected iree::Call")?;

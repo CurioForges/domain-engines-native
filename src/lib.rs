@@ -1,4 +1,5 @@
 //! Internal native execution contract for the model-asset scheduler.
+pub mod assets;
 pub mod iree;
 pub mod llama;
 pub mod whisper;
@@ -102,6 +103,8 @@ pub struct Device {
     pub name: String,
     pub kind: DeviceKind,
     pub selection: DeviceUse,
+    /// Native physical identity shared by adapters targeting the same device.
+    pub physical_id: Option<String>,
     pub total_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
 }
@@ -161,6 +164,12 @@ pub enum OffloadSplit {
     Row,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuOffload {
+    Single,
+    Split(OffloadSplit),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Operation {
     pub name: &'static str,
@@ -187,6 +196,8 @@ pub struct Description {
     pub precision: &'static str,
     pub sharding: &'static str,
     pub offload_splits: &'static [OffloadSplit],
+    /// Whether selecting an offload device can succeed with no GPU backend.
+    pub offload_may_fallback_to_host: bool,
     pub load_progress: Progress,
     pub load_stop: Stop,
     pub operations: &'static [Operation],
@@ -218,15 +229,36 @@ pub struct LoadedFacts {
     pub native: Option<Box<dyn Any>>,
 }
 
+#[derive(Default)]
+struct StopSignal {
+    requested: AtomicBool,
+    parents: Option<[StopToken; 2]>,
+}
+
 #[derive(Clone, Default)]
-pub struct StopToken(Arc<AtomicBool>);
+pub struct StopToken(Arc<StopSignal>);
 
 impl StopToken {
     pub fn request(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.requested.store(true, Ordering::Relaxed);
     }
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.requested.load(Ordering::Relaxed)
+            || self
+                .0
+                .parents
+                .as_ref()
+                .is_some_and(|parents| parents.iter().any(Self::requested))
+    }
+
+    fn either(first: Option<&Self>, second: Option<&Self>) -> Option<Self> {
+        match (first, second) {
+            (Some(first), Some(second)) => Some(Self(Arc::new(StopSignal {
+                requested: AtomicBool::new(false),
+                parents: Some([first.clone(), second.clone()]),
+            }))),
+            _ => first.or(second).cloned(),
+        }
     }
 }
 
@@ -315,6 +347,24 @@ pub trait Backend {
     fn description(&self) -> &'static Description;
     fn devices(&self) -> Result<Inventory>;
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>>;
+
+    /// Apply a scheduled placement using this backend's native options.
+    /// A scheduler-level stop can still be observed between stages when the
+    /// native loader has no stop callback.
+    fn load_selected(
+        &self,
+        request: Load<'_>,
+        offload: Option<GpuOffload>,
+        mut control: Control<'_>,
+    ) -> Result<Box<dyn Loaded>> {
+        if offload.is_some() {
+            return Err(Error::Unsupported("scheduled accelerator offload"));
+        }
+        if self.description().load_stop == Stop::Unsupported {
+            control.stop = None;
+        }
+        self.load(request, control)
+    }
 }
 
 pub trait Loaded {
@@ -323,6 +373,8 @@ pub trait Loaded {
 }
 
 pub trait Execution {
+    /// Identify the operation selected by the native input discriminator.
+    fn operation(&self, input: &dyn Any) -> Result<&'static str>;
     fn execute(&mut self, input: &dyn Any, control: Control<'_>) -> Result<NativeOutput>;
 }
 
@@ -336,12 +388,23 @@ impl Registry {
     /// The native directories must still contain the original, trusted DLLs
     /// built from the pinned headers. Loading a DLL runs its initialization.
     pub unsafe fn with_builtins() -> Result<Self> {
-        let root = Path::new(env!("ATELIER_NATIVE_BUILD"));
         let mut registry = Self::default();
-        registry.register(unsafe { llama::Llama::open(&root.join("llama/bin")) }?)?;
-        registry.register(unsafe { whisper::Whisper::open(&root.join("whisper/bin")) }?)?;
-        registry.register(iree::Iree::new()?)?;
+        for id in ["llama.cpp", "whisper.cpp", "iree"] {
+            unsafe { registry.open_builtin(id)? };
+        }
         Ok(registry)
+    }
+
+    unsafe fn open_builtin(&mut self, id: &str) -> Result<()> {
+        let root = Path::new(env!("ATELIER_NATIVE_BUILD"));
+        match id {
+            "llama.cpp" => self.register(unsafe { llama::Llama::open(&root.join("llama/bin")) }?),
+            "whisper.cpp" => {
+                self.register(unsafe { whisper::Whisper::open(&root.join("whisper/bin")) }?)
+            }
+            "iree" => self.register(iree::Iree::new()?),
+            _ => Err(Error::Unsupported("native backend")),
+        }
     }
 
     pub fn register(&mut self, backend: impl Backend + 'static) -> Result<()> {

@@ -22,6 +22,10 @@ Atelier next-generation native engine domain, independent Windows-first model-as
 
 权重、执行状态、VM module、session 和 buffer view 由 Rust 所有。依赖资源由句柄持有至最后一次使用，执行入口通过 `&mut self` 串行访问同一 context/state/session。原生资源不跨 Rust 线程移动，`StopToken` 可从其他线程发出停止请求。GGML 两套 DLL import 名独立。进程持有已初始化的 GGML 动态库，装载与会写全局状态的初始化和普通调用互斥。回调同步交付原生事件，回调必须返回后调用才能继续。
 
+## 模块二的 Rust 入口
+
+`assets::Scheduler` 接收模型资产和部署可用的设备方案，使用原生后端的实时资源事实取得执行租用。开发接口、支持边界和 Windows 实测见 [#4 模型资产与资源调度](docs/issue-4-model-assets.md)。
+
 ## Windows x86_64 构建
 
 在 x64 Visual Studio Developer PowerShell 7 中运行。需要 Rust MSVC 工具链、CMake、Ninja 和 LLVM 的 `libclang.dll`。如 LLVM 未在搜索路径上，把 `LIBCLANG_PATH` 设为其目录。Cargo 生成与固定头文件匹配的 C ABI 绑定。项目直接使用 llama.cpp/whisper.cpp DLL 和 IREE 的静态运行库。

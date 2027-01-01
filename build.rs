@@ -44,6 +44,19 @@ fn main() {
             .unwrap();
     }
 
+    // Both pinned GGML headers use the same device property layout through
+    // device_id. Whisper's trailing device capability struct is larger.
+    let ggml = sources.join("whisper/ggml/include/ggml-backend.h");
+    println!("cargo:rerun-if-changed={}", ggml.display());
+    bindgen::Builder::default()
+        .header(ggml.to_str().unwrap())
+        .allowlist_type("ggml_backend_dev_props")
+        .generate_comments(false)
+        .generate()
+        .expect("generate GGML device properties")
+        .write_to_file(out.join("ggml-device.rs"))
+        .unwrap();
+
     let iree = sources.join("iree/runtime/src");
     let include = iree.display();
     for header in ["iree/runtime/api.h", "iree/vm/bytecode/module.h"] {
