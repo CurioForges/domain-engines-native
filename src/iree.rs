@@ -1,4 +1,5 @@
 //! IREE VMFB modules, HAL devices, runtime sessions and native VM/HAL values.
+mod vulkan_identity;
 use crate::{
     Artifact, ArtifactKind, Backend, Control, Delivery, Description, Device, DeviceId, DeviceKind,
     DeviceUse, Error, Execution, Inventory, Load, Loaded, LoadedFacts, NativeOutput, Operation,
@@ -72,6 +73,8 @@ impl Iree {
         Ok(Self(Rc::new(Instance {
             pointer,
             drivers: RefCell::new(BTreeMap::new()),
+            vulkan_identity: RefCell::new(None),
+            windows: crate::windows_gpu::Facts::default(),
         })))
     }
 }
@@ -80,6 +83,8 @@ struct Instance {
     pointer: *mut raw::iree_runtime_instance_t,
     // IREE recommends reusing driver handles when creating multiple devices.
     drivers: RefCell<BTreeMap<String, Rc<Driver>>>,
+    vulkan_identity: RefCell<Option<vulkan_identity::Probe>>,
+    windows: crate::windows_gpu::Facts,
 }
 
 impl Instance {
@@ -152,11 +157,28 @@ impl Backend for Iree {
         for info in drivers.as_slice() {
             let name = unsafe { copy_string(info.driver_name) };
             match self.discover(&name) {
-                Ok(devices) => inventory.devices.extend(devices),
+                Ok(mut devices) => {
+                    if name == "vulkan"
+                        && let Err(error) = vulkan_identity::enrich(
+                            &mut self.0.vulkan_identity.borrow_mut(),
+                            &self.0.windows,
+                            &mut devices,
+                        )
+                    {
+                        inventory
+                            .unavailable
+                            .push(("vulkan-resource-facts".into(), error));
+                    }
+                    inventory.devices.extend(devices);
+                }
                 Err(error) => inventory.unavailable.push((name, error)),
             }
         }
         Ok(inventory)
+    }
+
+    fn process_gpu_bytes(&self, physical_id: &str) -> Option<u64> {
+        self.0.windows.process_bytes(physical_id)
     }
 
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {
