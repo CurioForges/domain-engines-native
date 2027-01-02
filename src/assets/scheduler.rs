@@ -75,6 +75,8 @@ struct State {
     sessions: BTreeMap<String, Session>,
     active: BTreeMap<String, StopToken>,
     standard_gpus: BTreeSet<String>,
+    /// Deferred commitments by physical GPU, separate from live device usage.
+    gpu_commitments: BTreeMap<String, u64>,
     allocating: bool,
     workers: usize,
     closed: bool,
@@ -381,9 +383,8 @@ impl Core {
             else {
                 continue;
             };
-            let choice = candidates.and_then(|(plans, devices)| {
-                choose(plans, &devices, standard, &state.standard_gpus)
-            });
+            let choice =
+                candidates.and_then(|(plans, devices)| choose(plans, &devices, standard, &state));
             let choice = match choice {
                 Ok(Some(choice)) => choice,
                 Ok(None) => {
@@ -449,15 +450,14 @@ impl Core {
             owner: &self,
             allocated: false,
             slots: choice.slots,
+            commitments: choice.commitments,
             session: session.as_deref(),
             active: Some(call.request.message_id.clone()),
         };
         let stop =
             StopToken::either(Some(&call.stop), invalidation.as_ref()).expect("message stop");
         let services = &call.request.services;
-        let prepared = self.prepare(asset.as_ref(), &choice.plan, &stop, services);
-        lease.allocation_finished();
-        let mut context = match prepared {
+        let mut context = match self.prepare(asset.as_ref(), &choice.plan, &stop, services) {
             Ok(context) => context,
             Err(error) => {
                 drop(lease);
@@ -465,6 +465,7 @@ impl Core {
                 return;
             }
         };
+        lease.allocation_finished();
         services.observe(Observation::Allocated(&choice.plan.devices));
         let (result, reusable) = run_context(context.as_mut(), &mut call, &stop);
         let Some(session) = session.as_deref().filter(|_| result.is_ok() && reusable) else {
@@ -541,14 +542,19 @@ struct Lease<'a> {
     owner: &'a Core,
     allocated: bool,
     slots: Vec<String>,
+    commitments: Vec<(String, u64)>,
     session: Option<&'a str>,
     active: Option<String>,
 }
 
 impl Lease<'_> {
     fn allocation_finished(&mut self) {
+        let mut state = self.owner.state.lock().unwrap();
+        for (gpu, bytes) in &self.commitments {
+            *state.gpu_commitments.entry(gpu.clone()).or_default() += bytes;
+        }
         self.allocated = true;
-        self.owner.state.lock().unwrap().allocating = false;
+        state.allocating = false;
         self.owner.notify.notify_all();
     }
 
@@ -562,7 +568,20 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut state = self.owner.state.lock().unwrap();
-        if !self.allocated {
+        if self.allocated {
+            // WDDM cannot identify which lease has fulfilled its commitment.
+            // Keep the full commitment until the native context has gone.
+            for (gpu, bytes) in &self.commitments {
+                let total = state
+                    .gpu_commitments
+                    .get_mut(gpu)
+                    .expect("admitted GPU commitment");
+                *total -= bytes;
+                if *total == 0 {
+                    state.gpu_commitments.remove(gpu);
+                }
+            }
+        } else {
             state.allocating = false;
         }
         for slot in &self.slots {
@@ -610,13 +629,14 @@ pub(super) fn check_stop(stop: &StopToken) -> Result<()> {
 struct Choice {
     plan: Plan,
     slots: Vec<String>,
+    commitments: Vec<(String, u64)>,
 }
 
 fn choose(
     plans: Vec<Plan>,
     devices: &[Device],
     standard: bool,
-    slots: &BTreeSet<String>,
+    state: &State,
 ) -> Result<Option<Choice>> {
     let mut waiting = false;
     let mut best = None;
@@ -624,6 +644,7 @@ fn choose(
     for plan in plans {
         let mut fit = true;
         let mut gpus = BTreeSet::new();
+        let mut commitments = Vec::new();
         let mut rank = Vec::new();
         let mut allowed = !plan.devices.is_empty();
         for demand in &plan.devices {
@@ -631,7 +652,7 @@ fn choose(
                 allowed = false;
                 break;
             };
-            if device.selection == DeviceUse::ReportedOnly {
+            if device.selection == DeviceUse::ReportedOnly || demand.deferred_bytes > demand.bytes {
                 allowed = false;
                 break;
             }
@@ -655,10 +676,14 @@ fn choose(
                     break;
                 }
                 let occupied = total.saturating_sub(free);
-                fit &= demand.bytes <= limit.saturating_sub(occupied)
-                    && (!standard || !slots.contains(id));
-                rank.push((free, Reverse(id.clone())));
-            } else if device.kind == DeviceKind::Cpu {
+                let committed = state.gpu_commitments.get(id).copied().unwrap_or(0);
+                fit &= demand.bytes <= limit.saturating_sub(occupied).saturating_sub(committed)
+                    && (!standard || !state.standard_gpus.contains(id));
+                rank.push((free.saturating_sub(committed), Reverse(id.clone())));
+                if demand.deferred_bytes != 0 {
+                    commitments.push((id.clone(), demand.deferred_bytes));
+                }
+            } else if device.kind == DeviceKind::Cpu && demand.deferred_bytes == 0 {
                 if demand.bytes != 0 {
                     let (Some(total), Some(free)) = (device.total_bytes, device.available_bytes)
                     else {
@@ -682,6 +707,7 @@ fn choose(
         }
         let choice = Choice {
             plan,
+            commitments,
             slots: if standard {
                 gpus.into_iter().collect()
             } else {
@@ -703,3 +729,6 @@ fn choose(
         Err(Error::ResourceUnavailable)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -59,10 +59,7 @@ impl Adapter for LlamaText {
                 .iter()
                 .filter(|device| device.selection == DeviceUse::Host)
                 .map(|device| Plan {
-                    devices: vec![DeviceDemand {
-                        device: device.id.clone(),
-                        bytes: *bytes,
-                    }],
+                    devices: vec![DeviceDemand::eager(device.id.clone(), *bytes)],
                     split: None,
                 })
                 .collect(),
@@ -85,10 +82,7 @@ impl Adapter for LlamaText {
                     devices: devices
                         .iter()
                         .zip(bytes_per_device.iter())
-                        .map(|(device, bytes)| DeviceDemand {
-                            device: device.id.clone(),
-                            bytes: *bytes,
-                        })
+                        .map(|(device, bytes)| DeviceDemand::eager(device.id.clone(), *bytes))
                         .collect(),
                     split: *split,
                 };
@@ -536,10 +530,7 @@ impl Adapter for WhisperAudio {
                     && (selection == DeviceUse::Host || device.driver == "CUDA")
             })
             .map(|device| Plan {
-                devices: vec![DeviceDemand {
-                    device: device.id.clone(),
-                    bytes,
-                }],
+                devices: vec![DeviceDemand::eager(device.id.clone(), bytes)],
                 split: None,
             })
             .collect()

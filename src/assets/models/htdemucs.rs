@@ -94,15 +94,12 @@ impl Adapter for HTDemucs {
     }
 
     fn plans(&self, devices: &[Device]) -> Vec<Plan> {
-        // GPU execution in v0.9.9 allocates additional device memory after session creation.
+        // v0.9.9 does not expose the GPU session's initial allocation demand.
         devices
             .iter()
             .filter(|device| device.selection == DeviceUse::Host)
             .map(|device| Plan {
-                devices: vec![DeviceDemand {
-                    device: device.id.clone(),
-                    bytes: WORKSPACE_BYTES,
-                }],
+                devices: vec![DeviceDemand::eager(device.id.clone(), WORKSPACE_BYTES)],
                 split: None,
             })
             .collect()

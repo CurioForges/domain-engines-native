@@ -189,8 +189,7 @@ impl Description {
     }
 }
 
-/// One asset-authored plan. Bytes cover all stages needed on each device,
-/// including any runtime allocations that must be available before execution.
+/// One asset-authored resource admission for the current allocation stage.
 pub struct Plan {
     pub devices: Vec<DeviceDemand>,
     pub split: Option<OffloadSplit>,
@@ -198,13 +197,28 @@ pub struct Plan {
 
 pub struct DeviceDemand {
     pub device: DeviceId,
+    /// Total admission demand, including the known deferred GPU commitment.
     pub bytes: u64,
+    /// Part of `bytes` that the native context will allocate later on this GPU.
+    /// This commitment does not cap subsequent execution growth.
+    pub deferred_bytes: u64,
+}
+
+impl DeviceDemand {
+    pub fn eager(device: DeviceId, bytes: u64) -> Self {
+        Self {
+            device,
+            bytes,
+            deferred_bytes: 0,
+        }
+    }
 }
 
 /// Resource configuration and business/native conversion belong to the asset.
 /// The scheduler runs open on the same thread that will own the native context.
-/// Before returning, open must materialize the GPU allocations required by the
-/// plan. No GPU allocation may be deferred to execution without a new admission.
+/// Before returning, open must materialize the current plan's eager GPU
+/// allocations. The scheduler holds declared deferred commitments on the same
+/// lease. Current device facts account for subsequent execution growth.
 pub trait Adapter: Send + Sync + 'static {
     fn description(&self) -> &Description;
     fn backend(&self) -> &'static str;
