@@ -65,19 +65,20 @@ fn accepted(reply: Value) -> Result<Value, abi::Error> {
 
 /// Run a single native `engines` generation until the Kernel shuts it down.
 pub fn run(scheduler: Scheduler) -> Result<(), abi::Error> {
-    run_with_gpu_load_profile(scheduler, None)
+    run_with_gpu_load_profiles(scheduler, Default::default())
 }
 
-pub fn run_with_gpu_load_profile(
+pub fn run_with_gpu_load_profiles(
     scheduler: Scheduler,
-    profile: Option<String>,
+    profiles: std::collections::BTreeMap<String, String>,
 ) -> Result<(), abi::Error> {
     if abi::version() >> 16 != 2 {
         return Err("Kernel client ABI major 2 is required".into());
     }
     let host = Arc::new(Host {
         scheduler,
-        gpu_load_storage: profile.map(|profile| Arc::new(gpu_load_storage::Storage(profile))),
+        gpu_load_storage: (!profiles.is_empty())
+            .then(|| Arc::new(gpu_load_storage::Storage(profiles))),
         tasks: Mutex::new(0),
         idle: Condvar::new(),
     });

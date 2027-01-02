@@ -10,21 +10,57 @@ use crate::{
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-const FAMILY: &str = "htdemucs";
 const CAPABILITY: &str = "audio-separation";
-const RATE: u32 = 44_100;
-const CHANNELS: [u16; 2] = [1, 2];
-const STEMS: [&str; 4] = ["drums", "bass", "other", "vocals"];
+struct SeparationSpec {
+    family: &'static str,
+    model: &'static str,
+    revision: &'static str,
+    precision: &'static str,
+    rate: u32,
+    input_channels: &'static [u16],
+    output_channels: &'static [u16],
+    stems: &'static [&'static str],
+}
+
+const HTDEMUCS: SeparationSpec = SeparationSpec {
+    family: "htdemucs",
+    model: "htdemucs/955717e8-q8_0",
+    revision: "955717e8-8726e21a",
+    precision: "Q8_0",
+    rate: 44_100,
+    input_channels: &[1, 2],
+    output_channels: &[1, 2],
+    stems: &["drums", "bass", "other", "vocals"],
+};
+const MOSSFORMER2: SeparationSpec = SeparationSpec {
+    family: "mossformer2",
+    model: "mossformer2/ss-16k-f32",
+    revision: "audio.cpp-gguf@0dc9c9307387635eb7731ae879671026c6994824",
+    precision: "F32",
+    rate: 16_000,
+    input_channels: &[1, 2],
+    output_channels: &[1],
+    stems: &["speaker_1", "speaker_2"],
+};
 const WORKSPACE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
-pub struct HTDemucs {
+pub struct AudioSeparation {
+    spec: &'static SeparationSpec,
     description: Description,
     source: Source,
     gpu_driver: Option<&'static str>,
 }
 
-impl HTDemucs {
-    pub fn q8_0(source: Source) -> Self {
+impl AudioSeparation {
+    pub fn htdemucs_q8_0(source: Source) -> Self {
+        Self::new(&HTDEMUCS, source)
+    }
+
+    pub fn mossformer2_ss_16k_f32(source: Source) -> Self {
+        Self::new(&MOSSFORMER2, source)
+    }
+
+    fn new(spec: &'static SeparationSpec, source: Source) -> Self {
         let c4 = json!({
             "type":"object",
             "required":["owner","virtual_path","access_path","size","file_type","created_at","updated_at"],
@@ -41,9 +77,9 @@ impl HTDemucs {
         });
         Self {
             description: Description {
-                model: "htdemucs/955717e8-q8_0".into(),
-                revision: "955717e8-8726e21a".into(),
-                weight_precision: "Q8_0".into(),
+                model: spec.model.into(),
+                revision: spec.revision.into(),
+                weight_precision: spec.precision.into(),
                 capabilities: vec![Capability {
                     route: Route {
                         business: Business::Inference,
@@ -53,7 +89,7 @@ impl HTDemucs {
                     intent: None,
                     conditions: Some(json!({
                         "mime_type":"audio/wav", "sample_format":"pcm_s16le",
-                        "sample_rate_hz": RATE, "channels": CHANNELS, "stems": STEMS
+                        "sample_rate_hz": spec.rate, "channels": spec.input_channels, "stems": spec.stems
                     })),
                     special: Some(SpecialCapability {
                         name: CAPABILITY.into(),
@@ -64,14 +100,14 @@ impl HTDemucs {
                         result_schema: json!({
                             "type":"object","required":["stems"],"additionalProperties":false,
                             "properties":{"stems":{
-                                "type":"array","minItems":STEMS.len(),"maxItems":STEMS.len(),
+                                "type":"array","minItems":spec.stems.len(),"maxItems":spec.stems.len(),
                                 "items":{
                                     "type":"object","additionalProperties":false,
                                     "required":["stem","file","mime_type","duration_ms","sample_rate_hz","channels"],
                                     "properties":{
-                                        "stem":{"enum":STEMS},"file":c4,"mime_type":{"const":"audio/wav"},
+                                        "stem":{"enum":spec.stems},"file":c4,"mime_type":{"const":"audio/wav"},
                                         "duration_ms":{"type":"integer","minimum":0},
-                                        "sample_rate_hz":{"const":RATE},"channels":{"enum":CHANNELS}
+                                        "sample_rate_hz":{"const":spec.rate},"channels":{"enum":spec.output_channels}
                                     }
                                 }
                             }}
@@ -80,6 +116,7 @@ impl HTDemucs {
                     }),
                 }],
             },
+            spec,
             source,
             gpu_driver: None,
         }
@@ -97,14 +134,14 @@ impl HTDemucs {
             "weight_precision":self.description.weight_precision,
             "backend":self.backend(),
             "driver":self.gpu_driver?,
-            "load":Self::load_options(),
+            "load":self.load_options(),
             "session":self.session_options()
         }))
     }
 
-    fn load_options() -> LoadOptions {
+    fn load_options(&self) -> LoadOptions {
         LoadOptions {
-            family_hint: Some(FAMILY.into()),
+            family_hint: Some(self.spec.family.into()),
             ..Default::default()
         }
     }
@@ -114,7 +151,7 @@ impl HTDemucs {
             task: "sep".into(),
             mode: Mode::Offline,
             threads: 4,
-            options: if self.gpu_driver.is_none() {
+            options: if self.spec.family == "htdemucs" && self.gpu_driver.is_none() {
                 [("htdemucs.weight_type".into(), "f32".into())].into()
             } else {
                 Default::default()
@@ -123,7 +160,7 @@ impl HTDemucs {
     }
 }
 
-impl Adapter for HTDemucs {
+impl Adapter for AudioSeparation {
     fn description(&self) -> &Description {
         &self.description
     }
@@ -165,7 +202,7 @@ impl Adapter for HTDemucs {
             Load {
                 artifact: self.source.native(),
                 devices: &[],
-                options: &Self::load_options(),
+                options: &self.load_options(),
             },
             Control::default(),
         )?;
@@ -176,7 +213,8 @@ impl Adapter for HTDemucs {
                 options: &self.session_options(),
             })
             .map_err(|error| {
-                if self.gpu_driver.is_some()
+                if self.spec.family == "htdemucs"
+                    && self.gpu_driver.is_some()
                     && matches!(
                         audio_cpp::session_runtime_detail(&error),
                         Some(
@@ -192,11 +230,17 @@ impl Adapter for HTDemucs {
                 }
             })?;
         // The native session holds the model and registry until session destruction.
-        Ok(Box::new(Separation(execution)))
+        Ok(Box::new(Separation {
+            execution,
+            spec: self.spec,
+        }))
     }
 }
 
-struct Separation(Box<dyn Execution>);
+struct Separation {
+    execution: Box<dyn Execution>,
+    spec: &'static SeparationSpec,
+}
 
 impl Context for Separation {
     fn execute(
@@ -233,25 +277,33 @@ impl Separation {
         let wav = fs::read(path).map_err(Error::InputUnreadable)?;
         let wave = wave::read_pcm16(
             &wav,
-            RATE,
-            &CHANNELS,
-            "HTDemucs expects a PCM WAV",
-            "HTDemucs requires 44.1 kHz mono or stereo PCM16 WAV",
+            self.spec.rate,
+            self.spec.input_channels,
+            if self.spec.family == "htdemucs" {
+                "HTDemucs expects a PCM WAV"
+            } else {
+                "MossFormer2 expects a PCM WAV"
+            },
+            if self.spec.family == "htdemucs" {
+                "HTDemucs requires 44.1 kHz mono or stereo PCM16 WAV"
+            } else {
+                "MossFormer2 requires 16 kHz mono or stereo PCM16 WAV"
+            },
         )?;
         let mut request = audio_cpp::Request::new()?;
         request.set_audio(Audio {
             samples: &wave.samples,
-            sample_rate: RATE as i32,
+            sample_rate: self.spec.rate as i32,
             channels: wave.channels,
         })?;
         drop(wave);
         drop(wav);
         check_stop(stop)?;
         let result = self
-            .0
+            .execution
             .execute(&Input::Run(request), Control::default())?
             .downcast::<NativeResult>()
-            .map_err(|_| Error::Unsupported("native HTDemucs output"))?;
+            .map_err(|_| Error::Unsupported("native separation output"))?;
         let view = result.view();
         let mut stems = Vec::new();
         let mut output_dir = None;

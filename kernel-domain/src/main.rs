@@ -8,10 +8,10 @@ use atelier_native_backends::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{env, fs, path::PathBuf};
+use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 #[cfg(feature = "audio-cpp")]
-use atelier_native_backends::{Registry, assets::models::HTDemucs, audio_cpp::AudioCpp};
+use atelier_native_backends::{Registry, assets::models::AudioSeparation, audio_cpp::AudioCpp};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -22,7 +22,9 @@ struct Deployment {
     whisper_tiny_en: Option<PathBuf>,
     whisper_large_v3_q5_0: Option<WhisperLargeV3>,
     #[cfg(feature = "audio-cpp")]
-    htdemucs_q8_0: Option<HTDemucsDeployment>,
+    htdemucs_q8_0: Option<SeparationDeployment>,
+    #[cfg(feature = "audio-cpp")]
+    mossformer2_ss_16k_f32: Option<SeparationDeployment>,
 }
 
 #[derive(Deserialize)]
@@ -44,17 +46,17 @@ struct WhisperLargeV3 {
 #[cfg(feature = "audio-cpp")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HTDemucsDeployment {
+struct SeparationDeployment {
     gguf: PathBuf,
     libs: PathBuf,
     #[serde(default)]
-    device: HTDemucsDevice,
+    device: SeparationDevice,
 }
 
 #[cfg(feature = "audio-cpp")]
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum HTDemucsDevice {
+enum SeparationDevice {
     #[default]
     Cpu,
     Cuda,
@@ -62,7 +64,7 @@ enum HTDemucsDevice {
 }
 
 impl Deployment {
-    fn catalog(self) -> Result<(Catalog, Option<String>), atelier_native::Error> {
+    fn catalog(self) -> Result<(Catalog, BTreeMap<String, String>), atelier_native::Error> {
         let mut catalog = Catalog::default();
         if let Some(qwen) = self.qwen {
             let bytes = 1024 * MIB;
@@ -124,34 +126,48 @@ impl Deployment {
             ))?;
         }
         #[cfg(feature = "audio-cpp")]
-        if let Some(demucs) = self.htdemucs_q8_0 {
-            let asset = HTDemucs::q8_0(Source::File(demucs.gguf.clone()));
-            let asset = match demucs.device {
-                HTDemucsDevice::Cpu => asset,
-                HTDemucsDevice::Cuda => asset.on_gpu("CUDA"),
-                HTDemucsDevice::Vulkan => asset.on_gpu("Vulkan"),
+        let mut profiles = BTreeMap::new();
+        #[cfg(not(feature = "audio-cpp"))]
+        let profiles = BTreeMap::new();
+        #[cfg(feature = "audio-cpp")]
+        for (deployment, create) in [
+            (
+                self.htdemucs_q8_0,
+                AudioSeparation::htdemucs_q8_0 as fn(Source) -> AudioSeparation,
+            ),
+            (
+                self.mossformer2_ss_16k_f32,
+                AudioSeparation::mossformer2_ss_16k_f32,
+            ),
+        ] {
+            let Some(deployment) = deployment else {
+                continue;
             };
-            let profile =
-                asset
-                    .gpu_load_config()
-                    .and_then(|config| match demucs.gpu_load_profile(config) {
-                        Ok(profile) => Some(profile),
-                        Err(error) => {
-                            eprintln!(
-                                "Cannot identify deployment for GPU load predictions: {error}"
-                            );
-                            None
-                        }
-                    });
+            let asset = create(Source::File(deployment.gguf.clone()));
+            let asset = match deployment.device {
+                SeparationDevice::Cpu => asset,
+                SeparationDevice::Cuda => asset.on_gpu("CUDA"),
+                SeparationDevice::Vulkan => asset.on_gpu("Vulkan"),
+            };
+            if let Some(config) = asset.gpu_load_config() {
+                let model = config["model"].as_str().expect("asset model").to_owned();
+                match deployment.gpu_load_profile(config) {
+                    Ok(profile) => {
+                        profiles.insert(model, profile);
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot identify deployment for GPU load predictions: {error}")
+                    }
+                }
+            }
             catalog.register(asset)?;
-            return Ok((catalog, profile));
         }
-        Ok((catalog, None))
+        Ok((catalog, profiles))
     }
 }
 
 #[cfg(feature = "audio-cpp")]
-impl HTDemucsDeployment {
+impl SeparationDeployment {
     fn gpu_load_profile(&self, config: serde_json::Value) -> std::io::Result<String> {
         use sha2::{Digest, Sha256};
 
@@ -162,9 +178,9 @@ impl HTDemucsDeployment {
         }
 
         let plugin = match self.device {
-            HTDemucsDevice::Cuda => "ggml-cuda.dll",
-            HTDemucsDevice::Vulkan => "ggml-vulkan.dll",
-            HTDemucsDevice::Cpu => unreachable!("GPU load configuration requires a GPU"),
+            SeparationDevice::Cuda => "ggml-cuda.dll",
+            SeparationDevice::Vulkan => "ggml-vulkan.dll",
+            SeparationDevice::Cpu => unreachable!("GPU load configuration requires a GPU"),
         };
         let libraries = ["audiocpp.dll", "ggml.dll", "ggml-base.dll", plugin]
             .map(|library| digest(&self.libs.join(library)));
@@ -180,12 +196,25 @@ fn main() -> Result<(), atelier_native::Error> {
         .ok_or("usage: atelier-engines-domain <deployment.json>")?;
     let deployment: Deployment = serde_json::from_slice(&fs::read(config)?)?;
     #[cfg(feature = "audio-cpp")]
-    let audio_libs = deployment
-        .htdemucs_q8_0
-        .as_ref()
-        .map(|demucs| demucs.libs.clone());
+    let audio_libs = {
+        let mut libs = None;
+        for model in [
+            &deployment.htdemucs_q8_0,
+            &deployment.mossformer2_ss_16k_f32,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let directory = model.libs.canonicalize()?;
+            if libs.as_ref().is_some_and(|existing| existing != &directory) {
+                return Err("audio.cpp models must use the same native library bundle".into());
+            }
+            libs = Some(directory);
+        }
+        libs
+    };
     atelier_engines_domain::install_native_logs()?;
-    let (catalog, profile) = deployment.catalog()?;
+    let (catalog, profiles) = deployment.catalog()?;
     #[cfg(feature = "audio-cpp")]
     if let Some(libs) = audio_libs {
         let scheduler = Scheduler::start(catalog, move |backend| unsafe {
@@ -200,9 +229,9 @@ fn main() -> Result<(), atelier_native::Error> {
             }
             Ok(registry)
         })?;
-        return atelier_engines_domain::run_with_gpu_load_profile(scheduler, profile);
+        return atelier_engines_domain::run_with_gpu_load_profiles(scheduler, profiles);
     }
     // The build embeds the path to the trusted, pinned native libraries.
     let scheduler = unsafe { Scheduler::with_builtins(catalog)? };
-    atelier_engines_domain::run_with_gpu_load_profile(scheduler, profile)
+    atelier_engines_domain::run_with_gpu_load_profiles(scheduler, profiles)
 }

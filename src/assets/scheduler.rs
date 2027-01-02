@@ -796,6 +796,12 @@ pub struct GpuLoadKey {
     total_bytes: u64,
 }
 
+impl GpuLoadKey {
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
 struct GpuTrial {
     key: GpuLoadKey,
     predicted: Option<u64>,
