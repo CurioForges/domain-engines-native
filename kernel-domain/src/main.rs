@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, env, fs, path::PathBuf};
 #[cfg(feature = "audio-cpp")]
 use atelier_native_backends::{
     Registry,
-    assets::models::{AudioSeparation, IndexTts25, NemotronDiarization},
+    assets::models::{AudioSeparation, IndexTts25, NemotronDiarization, WeSpeaker},
     audio_cpp::AudioCpp,
 };
 
@@ -35,6 +35,8 @@ struct Deployment {
     indextts25_q8_0: Option<IndexTtsDeployment>,
     #[cfg(feature = "audio-cpp")]
     nemotron_3_diar_bf16: Option<NemotronDeployment>,
+    #[cfg(feature = "audio-cpp")]
+    wespeaker_f32: Option<WeSpeakerDeployment>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +85,13 @@ struct IndexTtsDeployment {
     segment_tokens: u32,
 }
 
+#[cfg(feature = "audio-cpp")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeSpeakerDeployment {
+    gguf: PathBuf,
+    libs: PathBuf,
+}
 #[cfg(feature = "audio-cpp")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,6 +301,26 @@ impl Deployment {
             }
             catalog.register(asset)?;
         }
+        #[cfg(feature = "audio-cpp")]
+        if let Some(deployment) = self.wespeaker_f32 {
+            let asset = WeSpeaker::f32(Source::File(deployment.gguf.clone()));
+            let config = asset.gpu_load_config();
+            let model = config["model"].as_str().expect("asset model").to_owned();
+            match gpu_load_profile(
+                &deployment.gguf,
+                &deployment.libs,
+                &AudioDevice::Cuda,
+                config,
+            ) {
+                Ok(profile) => {
+                    profiles.insert(model, profile);
+                }
+                Err(error) => {
+                    eprintln!("Cannot identify deployment for GPU load predictions: {error}");
+                }
+            }
+            catalog.register(asset)?;
+        }
         Ok((catalog, profiles))
     }
 }
@@ -344,6 +373,7 @@ fn main() -> Result<(), atelier_native::Error> {
             deployment.mossformer2_ss_16k_f32.as_ref().map(|m| &m.libs),
             deployment.indextts25_q8_0.as_ref().map(|m| &m.libs),
             deployment.nemotron_3_diar_bf16.as_ref().map(|m| &m.libs),
+            deployment.wespeaker_f32.as_ref().map(|m| &m.libs),
         ]
         .into_iter()
         .flatten()
