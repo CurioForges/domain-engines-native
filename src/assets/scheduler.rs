@@ -13,6 +13,7 @@ use std::{
 };
 
 type OpenRegistry = dyn Fn(Option<&str>) -> crate::Result<Registry> + Send + Sync;
+const RESOURCE_REFRESH: Duration = Duration::from_millis(250);
 
 pub struct Request {
     /// The kernel-assigned delivery ID, supplied by the processor.
@@ -59,6 +60,7 @@ struct Pending {
     asset: Arc<dyn Adapter>,
     route: Route,
     session: Option<String>,
+    rejected_gpu_room: BTreeMap<String, u64>,
 }
 
 struct Session {
@@ -75,6 +77,10 @@ struct State {
     sessions: BTreeMap<String, Session>,
     active: BTreeMap<String, StopToken>,
     standard_gpus: BTreeSet<String>,
+    /// Deferred commitments by physical GPU, separate from live device usage.
+    gpu_commitments: BTreeMap<String, u64>,
+    /// In-memory index of successful observations for the current asset configuration.
+    gpu_loads: BTreeMap<GpuLoadKey, u64>,
     allocating: bool,
     workers: usize,
     closed: bool,
@@ -194,6 +200,16 @@ impl Scheduler {
         &self.core.catalog
     }
 
+    /// Supply previously recorded predictions for this catalog and loading configuration.
+    pub fn restore_gpu_loads(&self, predictions: impl IntoIterator<Item = (GpuLoadKey, u64)>) {
+        self.core
+            .state
+            .lock()
+            .unwrap()
+            .gpu_loads
+            .extend(predictions);
+    }
+
     pub fn ordinary(&self, route: Route, model: &str, request: Request) -> Result<Job> {
         self.enqueue(route, model, None, request)
     }
@@ -243,6 +259,7 @@ impl Scheduler {
             asset: asset.clone(),
             route,
             session: session.map(str::to_owned),
+            rejected_gpu_room: BTreeMap::new(),
         });
         self.core.notify.notify_all();
         Ok(job)
@@ -381,18 +398,22 @@ impl Core {
             else {
                 continue;
             };
+            let head = &state.waiting[index];
             let choice = candidates.and_then(|(plans, devices)| {
-                choose(plans, &devices, standard, &state.standard_gpus)
+                choose(
+                    plans,
+                    &devices,
+                    standard,
+                    &state,
+                    asset.description().model.as_str(),
+                    &head.rejected_gpu_room,
+                )
             });
             let choice = match choice {
                 Ok(Some(choice)) => choice,
                 Ok(None) => {
                     // External users can free memory without notifying this process.
-                    state = self
-                        .notify
-                        .wait_timeout(state, Duration::from_millis(250))
-                        .unwrap()
-                        .0;
+                    state = self.notify.wait_timeout(state, RESOURCE_REFRESH).unwrap().0;
                     continue;
                 }
                 Err(error) => {
@@ -410,6 +431,7 @@ impl Core {
                 .as_ref()
                 .map(|id| state.sessions[id].stop.clone());
             state.allocating = true;
+            let isolated = state.workers == 0;
             state.workers += 1;
             state.standard_gpus.extend(choice.slots.iter().cloned());
             state.active.insert(id.clone(), pending.call.stop.clone());
@@ -421,7 +443,7 @@ impl Core {
             let spawned = thread::Builder::new()
                 .name("engine-execution".into())
                 .spawn(move || {
-                    worker.run(pending, choice, invalidation);
+                    worker.run(pending, choice, invalidation, isolated);
                 });
             if let Err(error) = spawned {
                 state.allocating = false;
@@ -438,34 +460,41 @@ impl Core {
         }
     }
 
-    fn run(self: Arc<Self>, pending: Pending, choice: Choice, invalidation: Option<StopToken>) {
-        let Pending {
-            mut call,
-            asset,
-            session,
-            ..
-        } = pending;
+    fn run(
+        self: Arc<Self>,
+        mut pending: Pending,
+        mut choice: Choice,
+        invalidation: Option<StopToken>,
+        isolated: bool,
+    ) {
+        let session = pending.session.clone();
         let mut lease = Lease {
             owner: &self,
             allocated: false,
-            slots: choice.slots,
+            slots: std::mem::take(&mut choice.slots),
+            commitments: std::mem::take(&mut choice.commitments),
             session: session.as_deref(),
-            active: Some(call.request.message_id.clone()),
+            active: Some(pending.call.request.message_id.clone()),
         };
-        let stop =
-            StopToken::either(Some(&call.stop), invalidation.as_ref()).expect("message stop");
-        let services = &call.request.services;
-        let prepared = self.prepare(asset.as_ref(), &choice.plan, &stop, services);
-        lease.allocation_finished();
-        let mut context = match prepared {
-            Ok(context) => context,
+        let stop = StopToken::either(Some(&pending.call.stop), invalidation.as_ref())
+            .expect("message stop");
+        let mut context = match self.prepare(&mut pending, &choice, &stop, isolated, &mut lease) {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                lease.requeue(pending, &stop);
+                return;
+            }
             Err(error) => {
                 drop(lease);
-                call.finish(Err(error));
+                pending.call.finish(Err(error));
                 return;
             }
         };
-        services.observe(Observation::Allocated(&choice.plan.devices));
+        lease.allocation_finished();
+        let mut call = pending.call;
+        call.request
+            .services
+            .observe(Observation::Allocated(&choice.plan.devices));
         let (result, reusable) = run_context(context.as_mut(), &mut call, &stop);
         let Some(session) = session.as_deref().filter(|_| result.is_ok() && reusable) else {
             drop(context);
@@ -507,19 +536,130 @@ impl Core {
 
     fn prepare(
         &self,
-        adapter: &dyn Adapter,
-        plan: &Plan,
+        pending: &mut Pending,
+        choice: &Choice,
         stop: &StopToken,
-        services: &Services,
-    ) -> Result<Box<dyn Context>> {
+        isolated: bool,
+        lease: &mut Lease<'_>,
+    ) -> Result<Option<Box<dyn Context>>> {
         check_stop(stop)?;
+        let adapter = pending.asset.as_ref();
         let registry = (self.registry)(Some(adapter.backend()))?;
         let backend = registry
             .get(adapter.backend())
             .ok_or(Error::Unsupported("asset backend"))?;
-        let context = adapter.open_observed(backend, plan, stop, services)?;
+        let before: Vec<_> = choice
+            .trials
+            .iter()
+            .map(|gpu| backend.process_gpu_bytes(&gpu.key.physical_id))
+            .collect();
+        let services = &pending.call.request.services;
+        let context = match adapter.open_observed(backend, &choice.plan, stop, services) {
+            Err(Error::ResourceUnavailable) if !choice.trials.is_empty() => {
+                for trial in &choice.trials {
+                    pending
+                        .rejected_gpu_room
+                        .insert(trial.key.physical_id.clone(), trial.room);
+                }
+                return Ok(None);
+            }
+            result => result?,
+        };
         check_stop(stop)?;
-        Ok(context)
+        if choice.trials.is_empty() {
+            return Ok(Some(context));
+        }
+
+        let local_growth: Vec<_> = choice
+            .trials
+            .iter()
+            .zip(before)
+            .map(|(trial, before)| {
+                backend
+                    .process_gpu_bytes(&trial.key.physical_id)?
+                    .checked_sub(before?)
+                    .filter(|&bytes| bytes != 0)
+            })
+            .collect();
+        let sample = || -> Result<Vec<_>> {
+            let inventory = backend.devices()?;
+            choice
+                .trials
+                .iter()
+                .map(|trial| trial.live_memory(&inventory.devices))
+                .collect()
+        };
+        let mut memory = sample()?;
+        if choice
+            .trials
+            .iter()
+            .zip(&local_growth)
+            .zip(&memory)
+            .any(|((trial, &growth), &(_, free))| trial.unreflected(growth, free) != 0)
+        {
+            // A completed native load can precede the dedicated usage update in PDH.
+            thread::sleep(RESOURCE_REFRESH);
+            check_stop(stop)?;
+            memory = sample()?;
+        }
+        let mut checks = Vec::new();
+        let mut admitted = true;
+        for ((trial, growth), (total, free)) in choice.trials.iter().zip(local_growth).zip(memory) {
+            let id = &trial.key.physical_id;
+            let committed = self
+                .state
+                .lock()
+                .unwrap()
+                .gpu_commitments
+                .get(id)
+                .copied()
+                .unwrap_or(0);
+            let occupied = total.saturating_sub(free);
+            // Vulkan can allocate local memory before those bytes become resident
+            // in the whole-card WDDM counter. Cover the measured outstanding
+            // difference with the existing lease commitment, including across the
+            // next serialized allocation. WDDM remains the usage authority.
+            let outstanding = trial.unreflected(growth, free);
+            let effective_commitment = committed
+                .saturating_add(trial.deferred)
+                .saturating_add(outstanding);
+            if occupied.saturating_add(effective_commitment)
+                > gpu_limit(total, pending.route.business != Business::Inference)
+            {
+                pending.rejected_gpu_room.insert(id.clone(), trial.room);
+                admitted = false;
+            } else if outstanding != 0 {
+                lease.commitments.push((id.clone(), outstanding));
+            }
+            let observed = growth.filter(|_| isolated);
+            checks.push((trial, total, free, effective_commitment, observed));
+        }
+        check_stop(stop)?;
+        for (trial, total, free, committed, observed) in checks {
+            if admitted
+                && let Some(bytes) = observed.filter(|bytes| Some(*bytes) != trial.predicted)
+                && services
+                    .record_gpu_load
+                    .as_ref()
+                    .is_none_or(|record| record(&trial.key, bytes))
+            {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .gpu_loads
+                    .insert(trial.key.clone(), bytes);
+            }
+            services.observe(Observation::GpuLoadChecked {
+                physical_id: &trial.key.physical_id,
+                predicted_bytes: trial.predicted,
+                observed_bytes: observed,
+                total_bytes: total,
+                available_bytes: free,
+                committed_bytes: committed,
+                admitted,
+            });
+        }
+        Ok(admitted.then_some(context))
     }
 
     fn next_turn(&self, id: &str) -> Option<Call> {
@@ -541,14 +681,30 @@ struct Lease<'a> {
     owner: &'a Core,
     allocated: bool,
     slots: Vec<String>,
+    commitments: Vec<(String, u64)>,
     session: Option<&'a str>,
     active: Option<String>,
 }
 
 impl Lease<'_> {
+    fn requeue(&mut self, pending: Pending, stop: &StopToken) {
+        let mut state = self.owner.state.lock().unwrap();
+        if state.closed || stop.requested() {
+            pending.call.finish(Err(Error::Stopped));
+        } else {
+            self.session = None;
+            // The trial was the head of its priority class when selected.
+            state.waiting.push_front(pending);
+        }
+    }
+
     fn allocation_finished(&mut self) {
+        let mut state = self.owner.state.lock().unwrap();
+        for (gpu, bytes) in &self.commitments {
+            *state.gpu_commitments.entry(gpu.clone()).or_default() += bytes;
+        }
         self.allocated = true;
-        self.owner.state.lock().unwrap().allocating = false;
+        state.allocating = false;
         self.owner.notify.notify_all();
     }
 
@@ -562,7 +718,20 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut state = self.owner.state.lock().unwrap();
-        if !self.allocated {
+        if self.allocated {
+            // WDDM cannot identify which lease has fulfilled its commitment.
+            // Keep the full commitment until the native context has gone.
+            for (gpu, bytes) in &self.commitments {
+                let total = state
+                    .gpu_commitments
+                    .get_mut(gpu)
+                    .expect("admitted GPU commitment");
+                *total -= bytes;
+                if *total == 0 {
+                    state.gpu_commitments.remove(gpu);
+                }
+            }
+        } else {
             state.allocating = false;
         }
         for slot in &self.slots {
@@ -610,13 +779,62 @@ pub(super) fn check_stop(stop: &StopToken) -> Result<()> {
 struct Choice {
     plan: Plan,
     slots: Vec<String>,
+    commitments: Vec<(String, u64)>,
+    trials: Vec<GpuTrial>,
+}
+
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GpuLoadKey {
+    model: String,
+    physical_id: String,
+    device_name: String,
+    driver: String,
+    total_bytes: u64,
+}
+
+struct GpuTrial {
+    key: GpuLoadKey,
+    predicted: Option<u64>,
+    free_before: u64,
+    room: u64,
+    deferred: u64,
+}
+
+impl GpuTrial {
+    fn live_memory(&self, devices: &[Device]) -> Result<(u64, u64)> {
+        devices
+            .iter()
+            .find_map(|device| {
+                (device.physical_id.as_ref() == Some(&self.key.physical_id)
+                    && device.driver == self.key.driver)
+                    .then_some(())?;
+                Some((device.total_bytes?, device.available_bytes?))
+            })
+            .ok_or(Error::Unsupported("GPU memory facts after native load"))
+    }
+
+    fn unreflected(&self, growth: Option<u64>, free: u64) -> u64 {
+        growth
+            .unwrap_or(0)
+            .saturating_sub(self.free_before.saturating_sub(free))
+    }
+}
+
+fn gpu_limit(total: u64, standard: bool) -> u64 {
+    if standard {
+        total
+    } else {
+        total - total.div_ceil(5)
+    }
 }
 
 fn choose(
     plans: Vec<Plan>,
     devices: &[Device],
     standard: bool,
-    slots: &BTreeSet<String>,
+    state: &State,
+    model: &str,
+    rejected: &BTreeMap<String, u64>,
 ) -> Result<Option<Choice>> {
     let mut waiting = false;
     let mut best = None;
@@ -624,6 +842,8 @@ fn choose(
     for plan in plans {
         let mut fit = true;
         let mut gpus = BTreeSet::new();
+        let mut commitments = Vec::new();
+        let mut trials = Vec::new();
         let mut rank = Vec::new();
         let mut allowed = !plan.devices.is_empty();
         for demand in &plan.devices {
@@ -631,7 +851,11 @@ fn choose(
                 allowed = false;
                 break;
             };
-            if device.selection == DeviceUse::ReportedOnly {
+            if device.selection == DeviceUse::ReportedOnly
+                || demand
+                    .bytes
+                    .is_some_and(|bytes| demand.deferred_bytes > bytes)
+            {
                 allowed = false;
                 break;
             }
@@ -645,28 +869,59 @@ fn choose(
                     allowed = false;
                     break;
                 };
-                let limit = if standard {
-                    total
-                } else {
-                    total - total.div_ceil(5)
-                };
-                if !gpus.insert(id.clone()) || demand.bytes == 0 || demand.bytes > limit {
+                let limit = gpu_limit(total, standard);
+                if !gpus.insert(id.clone())
+                    || demand
+                        .bytes
+                        .is_some_and(|bytes| bytes == 0 || bytes > limit)
+                    || demand.deferred_bytes > limit
+                {
                     allowed = false;
                     break;
                 }
                 let occupied = total.saturating_sub(free);
-                fit &= demand.bytes <= limit.saturating_sub(occupied)
-                    && (!standard || !slots.contains(id));
-                rank.push((free, Reverse(id.clone())));
-            } else if device.kind == DeviceKind::Cpu {
-                if demand.bytes != 0 {
+                let committed = state.gpu_commitments.get(id).copied().unwrap_or(0);
+                let room = limit.saturating_sub(occupied).saturating_sub(committed);
+                fit &= !standard || !state.standard_gpus.contains(id);
+                if let Some(bytes) = demand.bytes {
+                    fit &= bytes <= room;
+                } else {
+                    let key = GpuLoadKey {
+                        model: model.into(),
+                        physical_id: id.clone(),
+                        device_name: device.name.clone(),
+                        driver: device.driver.clone(),
+                        total_bytes: total,
+                    };
+                    let predicted = state.gpu_loads.get(&key).copied();
+                    fit &= room > demand.deferred_bytes
+                        && predicted.unwrap_or(0).saturating_add(demand.deferred_bytes) <= room
+                        && rejected.get(id).is_none_or(|&failed_at| room > failed_at);
+                    trials.push(GpuTrial {
+                        key,
+                        predicted,
+                        free_before: free,
+                        room,
+                        deferred: demand.deferred_bytes,
+                    });
+                }
+                rank.push((free.saturating_sub(committed), Reverse(id.clone())));
+                if demand.deferred_bytes != 0 {
+                    commitments.push((id.clone(), demand.deferred_bytes));
+                }
+            } else if device.kind == DeviceKind::Cpu && demand.deferred_bytes == 0 {
+                let Some(bytes) = demand.bytes else {
+                    allowed = false;
+                    break;
+                };
+                if bytes != 0 {
                     let (Some(total), Some(free)) = (device.total_bytes, device.available_bytes)
                     else {
                         allowed = false;
                         break;
                     };
-                    allowed &= demand.bytes <= total;
-                    fit &= demand.bytes <= free;
+                    allowed &= bytes <= total;
+                    fit &= bytes <= free;
                 }
             } else {
                 allowed = false;
@@ -682,6 +937,8 @@ fn choose(
         }
         let choice = Choice {
             plan,
+            commitments,
+            trials,
             slots: if standard {
                 gpus.into_iter().collect()
             } else {
@@ -703,3 +960,6 @@ fn choose(
         Err(Error::ResourceUnavailable)
     }
 }
+
+#[cfg(test)]
+mod tests;

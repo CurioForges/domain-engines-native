@@ -11,15 +11,26 @@ use std::{
     sync::Arc,
 };
 
-pub use scheduler::{Job, Request, Scheduler};
+pub use scheduler::{GpuLoadKey, Job, Request, Scheduler};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Emit = dyn Fn(Value) -> Result<()> + Send + Sync;
+pub type Stage = dyn Fn() -> Result<String> + Send + Sync;
 pub type Publish = dyn Fn(&str, &str) -> Result<Value> + Send + Sync;
 pub type Observe = dyn Fn(Observation<'_>) + Send + Sync;
+pub type RecordGpuLoad = dyn Fn(&GpuLoadKey, u64) -> bool + Send + Sync;
 
 pub enum Observation<'a> {
     Allocated(&'a [DeviceDemand]),
+    GpuLoadChecked {
+        physical_id: &'a str,
+        predicted_bytes: Option<u64>,
+        observed_bytes: Option<u64>,
+        total_bytes: u64,
+        available_bytes: u64,
+        committed_bytes: u64,
+        admitted: bool,
+    },
     LoadFraction(f32),
     RunPercent(i32),
 }
@@ -27,6 +38,10 @@ pub enum Observation<'a> {
 #[derive(Default)]
 pub struct Services {
     pub observe: Option<Arc<Observe>>,
+    /// Persist an attributable initial load observation after admission.
+    pub record_gpu_load: Option<Arc<RecordGpuLoad>>,
+    /// Allocate a relative C4 staging path for an output file.
+    pub stage: Option<Arc<Stage>>,
     /// Publish a closed staging file under a logical C4 path.
     pub publish: Option<Arc<Publish>>,
 }
@@ -186,8 +201,7 @@ impl Description {
     }
 }
 
-/// One asset-authored plan. Bytes cover all stages needed on each device,
-/// including any runtime allocations that must be available before execution.
+/// One asset-authored resource admission for the current allocation stage.
 pub struct Plan {
     pub devices: Vec<DeviceDemand>,
     pub split: Option<OffloadSplit>,
@@ -195,13 +209,37 @@ pub struct Plan {
 
 pub struct DeviceDemand {
     pub device: DeviceId,
-    pub bytes: u64,
+    /// Total known admission demand. `None` confirms actual GPU use after open.
+    pub bytes: Option<u64>,
+    /// Known GPU commitment after open, included in `bytes` when known.
+    /// This commitment does not cap subsequent execution growth.
+    pub deferred_bytes: u64,
+}
+
+impl DeviceDemand {
+    pub fn eager(device: DeviceId, bytes: u64) -> Self {
+        Self {
+            device,
+            bytes: Some(bytes),
+            deferred_bytes: 0,
+        }
+    }
+
+    pub fn confirm_gpu(device: DeviceId) -> Self {
+        Self {
+            device,
+            bytes: None,
+            deferred_bytes: 0,
+        }
+    }
 }
 
 /// Resource configuration and business/native conversion belong to the asset.
 /// The scheduler runs open on the same thread that will own the native context.
-/// Before returning, open must materialize the GPU allocations required by the
-/// plan. No GPU allocation may be deferred to execution without a new admission.
+/// Before returning, open must materialize the current plan's eager GPU
+/// allocations. The scheduler holds declared deferred commitments on the same
+/// lease. Unknown GPU demand is checked against current device facts after open
+/// and before execute. Current device facts account for subsequent growth.
 pub trait Adapter: Send + Sync + 'static {
     fn description(&self) -> &Description;
     fn backend(&self) -> &'static str;

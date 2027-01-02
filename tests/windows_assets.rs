@@ -307,6 +307,7 @@ struct Probe {
     permit: Vec<DeviceId>,
     opened: Opened,
     generic: bool,
+    deferred_bytes: u64,
 }
 
 impl Adapter for Probe {
@@ -324,6 +325,16 @@ impl Adapter for Probe {
                 plan.devices
                     .iter()
                     .all(|item| self.permit.contains(&item.device))
+            })
+            .map(|mut plan| {
+                if self.deferred_bytes != 0 {
+                    let [demand] = plan.devices.as_mut_slice() else {
+                        panic!("the deferred fixture uses one device");
+                    };
+                    demand.bytes = demand.bytes.map(|bytes| bytes + self.deferred_bytes);
+                    demand.deferred_bytes = self.deferred_bytes;
+                }
+                plan
             })
             .collect()
     }
@@ -444,6 +455,7 @@ fn gpu_assets() {
     let ceiling = total - total.div_ceil(5);
     let floor = pressured + (free(&registry, &first.id) - pressured) / 2;
     let demand = ceiling - (total - floor);
+    let commitment = baseline - pressured;
     let opened = Opened::default();
     let mut catalog = Catalog::default();
     let register = |catalog: &mut Catalog, model, permit, bytes_per_device, split, generic| {
@@ -489,6 +501,12 @@ fn gpu_assets() {
                 permit,
                 opened: opened.clone(),
                 generic,
+                // Exercise an unfulfilled commitment with a real native context.
+                deferred_bytes: if model == "gen/deferred" {
+                    commitment
+                } else {
+                    0
+                },
             })
             .unwrap();
     };
@@ -511,6 +529,14 @@ fn gpu_assets() {
     register(
         &mut catalog,
         "gen/first",
+        vec![first.id.clone()],
+        vec![16 * MIB],
+        None,
+        true,
+    );
+    register(
+        &mut catalog,
+        "gen/deferred",
         vec![first.id.clone()],
         vec![16 * MIB],
         None,
@@ -707,12 +733,88 @@ fn gpu_assets() {
     assert_eq!(events[events.len() - 1].1, ids);
     drop(events);
 
+    gpu_commitment_admission(&scheduler, &registry, &first.id, floor, commitment);
     gpu_exit_paths(&scheduler, &registry, &first.id);
     scheduler.shutdown();
     let released = free(&registry, &first.id);
     assert!(released > general_resident);
     println!(
         "native GPU lease: ordinary baseline {before}, standard session {occupied}, general session {general_resident}, general close {general_released}, shutdown {released}"
+    );
+}
+
+fn gpu_commitment_admission(
+    scheduler: &Scheduler,
+    registry: &Registry,
+    device: &DeviceId,
+    floor: u64,
+    commitment: u64,
+) {
+    let hold = |model, id| {
+        let (started, running) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let mut request = generic(id);
+        request.services.observe = Some(Arc::new(move |event| {
+            if matches!(event, Observation::Allocated(_)) {
+                let _ = started.send(());
+                let _ = gate.lock().unwrap().recv();
+            }
+        }));
+        let job = scheduler.ordinary(GENERAL, model, request).unwrap();
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        (job, resume)
+    };
+
+    let (first, resume_first) = hold("gen/deferred", "deferred-first");
+    let (second, resume_second) = hold("gen/first", "deferred-second");
+    assert!(!scheduler.cancel_queued("deferred-first"));
+    assert!(!scheduler.cancel_queued("deferred-second"));
+    let free_with_both = free(registry, device);
+    assert!(free_with_both >= floor && free_with_both.saturating_sub(commitment) < floor);
+
+    let watch = |id| {
+        let (allocated, admitted) = mpsc::channel();
+        let mut request = generic(id);
+        request.services.observe = Some(Arc::new(move |event| {
+            if matches!(event, Observation::Allocated(_)) {
+                let _ = allocated.send(());
+            }
+        }));
+        let job = scheduler
+            .ordinary(GENERAL, "gen/pressure", request)
+            .unwrap();
+        (job, admitted)
+    };
+    let (queued, admitted) = watch("deferred-queued");
+    assert!(matches!(
+        admitted.recv_timeout(Duration::from_millis(350)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(scheduler.cancel_queued("deferred-queued"));
+    assert!(matches!(queued.wait(), Err(Error::QueuedCancelled)));
+
+    let (after_release, admitted) = watch("deferred-after-release");
+    resume_second.send(()).unwrap();
+    second.wait().unwrap();
+    let free_with_first = free(registry, device);
+    assert!(free_with_first.saturating_sub(commitment) < floor);
+    resume_first.send(()).unwrap();
+    first.wait().unwrap();
+    admitted.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(after_release.wait().unwrap()["result"]["continuation"].is_string());
+
+    let mut invalid = generic("deferred-failed-run");
+    invalid.data["input"]["prompt"] = Value::Null;
+    let failed = scheduler
+        .ordinary(GENERAL, "gen/deferred", invalid)
+        .unwrap();
+    assert!(matches!(failed.wait(), Err(Error::InvalidInput(_))));
+    let (after_failure, admitted) = watch("deferred-after-failure");
+    admitted.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(after_failure.wait().unwrap()["result"]["continuation"].is_string());
+    println!(
+        "native same-GPU admission: {free_with_both} bytes free with two contexts, {free_with_first} with one, {commitment} fixture commitment, {floor} qualifying free bytes for queued work"
     );
 }
 

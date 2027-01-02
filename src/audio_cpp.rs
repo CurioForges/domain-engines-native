@@ -202,13 +202,7 @@ impl AudioCpp {
     }
 
     pub fn request(&self) -> Result<Request> {
-        let raw = handle("audiocpp_request_create", unsafe {
-            self.runtime.api.audiocpp_request_create()
-        })?;
-        Ok(Request {
-            api: &self.runtime.api,
-            raw,
-        })
+        Request::new()
     }
 }
 
@@ -222,7 +216,7 @@ impl Drop for AudioCpp {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub struct LoadOptions {
     pub family_hint: Option<String>,
     pub config_id: Option<String>,
@@ -244,6 +238,10 @@ impl Backend for AudioCpp {
             }
         }
         Ok(inventory)
+    }
+
+    fn process_gpu_bytes(&self, physical_id: &str) -> Option<u64> {
+        self.windows.process_bytes(physical_id)
     }
 
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {
@@ -385,12 +383,13 @@ impl Model {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub enum Mode {
     Offline,
     Streaming,
 }
 
+#[derive(serde::Serialize)]
 pub struct SessionOptions {
     pub task: String,
     pub mode: Mode,
@@ -524,6 +523,18 @@ impl Drop for Request {
 }
 
 impl Request {
+    /// Create a native request after the process has opened audio.cpp.
+    pub fn new() -> Result<Self> {
+        let api = &RUNTIME
+            .get()
+            .ok_or(Error::Invalid("audio.cpp runtime has not been opened"))?
+            .api;
+        let raw = handle("audiocpp_request_create", unsafe {
+            api.audiocpp_request_create()
+        })?;
+        Ok(Self { api, raw })
+    }
+
     pub fn set_text(&mut self, text: &str, language: Option<&str>) -> Result<()> {
         let text = c_string(text)?;
         let language = language.map(c_string).transpose()?;
@@ -838,6 +849,17 @@ fn check(api: &raw::Api, operation: &'static str, status: raw::audiocpp_status) 
         Err(Error::native(operation, i64::from(status), unsafe {
             native_string(api.audiocpp_last_error())
         }))
+    }
+}
+
+pub(crate) fn session_runtime_detail(error: &Error) -> Option<&str> {
+    match error {
+        Error::Native {
+            operation: "audiocpp_session_create",
+            code: Some(code),
+            detail,
+        } if *code == i64::from(raw::audiocpp_status_AUDIOCPP_ERR_RUNTIME) => Some(detail),
+        _ => None,
     }
 }
 
