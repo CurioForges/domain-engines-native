@@ -29,3 +29,22 @@
 ## 责任边界
 
 Native weight store 创建失败仍由原生 C ABI 返回真实错误，外层不应将未知错误当成显存不足。PR39 后续审查可沿用现有精准 `session_runtime_detail` 机制将原生明确的 `failed to allocate wespeaker backend weight buffer` 映射为已有 `ResourceUnavailable`，不得增加另一套资源状态或盲目重试。此次不修改 PR39 的业务适配器，不声称已测物理 OOM、另一套平台/所有未部署模型。
+
+## 已接入音频资产实际回归（同一制品）
+
+使用 PR39 工作树真实 Windows release engine/acceptance probe，复用已验收 `issue14_windows.py`、`issue15_windows.py`、`issue20_windows.py`。前两个仅在本地临时验收脚本副本替换 `native_libs` 为本次 `bundle-libs`；第三个直接传入 `--libs`，输入及验收断言均不变。三个独立 Kernel 官方0.1.2 测试全部 exit 0（0/0/0），不以时间判断通过，未切生产。
+
+| 实际资产 | 结果 |
+|---|---|
+| #13 HTDemucs | 4+4 真实正式 C4 stems，queued cancel 与重建恢复通过；真实初载 545259520 bytes |
+| #14 MossFormer2 | CUDA mono/stereo 两轮、CPU mono/stereo、C4 wav/元数据、实际 GPU 缓存恢复通过；真实初载 224395264 bytes，正式记录前后相等 |
+| #15 IndexTTS2.5 | 真正普通/独立情绪/流式返回（2片段），取消、后续调用、同配置重建均通过；真实初载与恢复预测 2711617536 bytes，正式记录相等 |
+| #20 Nemotron3 | 3/10/12.8s 两轮真实 C4 原始概率向量及区间一致，最大边界差10ms；两块 GPU 均真实初载199229440 bytes，重建复用缓存、取消和复验通过 |
+
+独立实例 `Engine14-MossFormer2-1bc7f061`、`Engine15-IndexTTS25-68005e79`、`Engine20-Nemotron-57a1704a` 清理后 domains[] 全空。测试完成抽样 GPU0/1 显存101/89 MiB，utilization 0/0%。不外推未来其他模型。原始本地日志：
+
+- `G:/Development/acpp-load-regression14.log`: SHA256 20738dcbc6e80d1d04d67646f782683094e80a81e7b2ae862848ba47601ba40d
+- `G:/Development/acpp-load-regression15.log`: SHA256 c3a9125ebacefe22da3c2091645a9ab064cb1870b8d8b95f0bf8c6cc3d758795
+- `G:/Development/acpp-load-regression20.log`: SHA256 053279c5548ee042e3218bff0a0b6d06d35e1248f6245a5d039dd12619f35bef
+
+PowerShell 官方 AST 解析无错误、精确源 patch diff 一致与 reverse --check、源码和仓库 Git diff --check 均通过。原生完整 CUDA 构建及最终增量链接均成功。Rust 源及公开处理器契约未改，未重复全套无关硬件/上游测试；本次输出为源码补丁、可复现构建脚本、真实验收证据，并非正式发布授权。
