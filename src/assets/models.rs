@@ -1,4 +1,6 @@
 //! Native model adapters for the asset catalog.
+mod beats;
+pub use beats::Beats;
 #[cfg(feature = "audio-cpp")]
 mod index_tts25;
 #[cfg(feature = "audio-cpp")]
@@ -19,6 +21,23 @@ use crate::{
     Prepare, Stop, StopToken, llama, whisper,
 };
 use serde_json::{Value, json};
+
+fn c4_schema() -> Value {
+    json!({
+        "type":"object",
+        "required":["owner","virtual_path","access_path","size","file_type","created_at","updated_at"],
+        "properties":{
+            "owner":{"type":"string","minLength":1},
+            "virtual_path":{"type":"string","minLength":1},
+            "access_path":{"type":"string","minLength":1},
+            "size":{"type":"integer","minimum":0},
+            "file_type":{"type":"string"},
+            "created_at":{"type":"integer","minimum":0},
+            "updated_at":{"type":"integer","minimum":0}
+        },
+        "additionalProperties":false,"x-atelier-c4":true
+    })
+}
 
 /// Asset configuration. These settings are never supplied in a business call.
 pub struct LlamaText {

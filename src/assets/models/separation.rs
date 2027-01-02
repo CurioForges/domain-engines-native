@@ -61,20 +61,7 @@ impl AudioSeparation {
     }
 
     fn new(spec: &'static SeparationSpec, source: Source) -> Self {
-        let c4 = json!({
-            "type":"object",
-            "required":["owner","virtual_path","access_path","size","file_type","created_at","updated_at"],
-            "properties":{
-                "owner":{"type":"string","minLength":1},
-                "virtual_path":{"type":"string","minLength":1},
-                "access_path":{"type":"string","minLength":1},
-                "size":{"type":"integer","minimum":0},
-                "file_type":{"type":"string"},
-                "created_at":{"type":"integer","minimum":0},
-                "updated_at":{"type":"integer","minimum":0}
-            },
-            "additionalProperties":false,"x-atelier-c4":true
-        });
+        let c4 = super::c4_schema();
         Self {
             description: Description {
                 model: spec.model.into(),

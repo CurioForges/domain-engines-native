@@ -1,4 +1,6 @@
 //! Caller for the pinned Windows Kernel, using the public engines routes.
+#[path = "support/beats.rs"]
+mod beats;
 #[cfg(feature = "audio-cpp")]
 #[path = "support/htdemucs.rs"]
 mod htdemucs;
@@ -643,6 +645,9 @@ fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
 }
 
 abi::callback!(exercise, |scope, value: Value| {
+    if value["data"]["beats_manifest"].is_string() {
+        return Ok(Some(abi::ok(&beats::verify(scope, &value["data"]))?));
+    }
     let waveform = value["data"]["waveform"].as_str().unwrap();
     #[cfg(feature = "audio-cpp")]
     if let Some(emotion) = value["data"]["tts_emotion_reference"].as_str() {
