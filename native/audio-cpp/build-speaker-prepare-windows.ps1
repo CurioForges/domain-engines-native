@@ -1,4 +1,4 @@
-# Build the pinned audio.cpp C ABI, with the minimal prepare-stage patch.
+# Build the pinned audio.cpp C ABI, with the minimal native session-initialization patch.
 # Run in an x64 Visual Studio Developer PowerShell with CUDA on PATH.
 [CmdletBinding()]
 param(
