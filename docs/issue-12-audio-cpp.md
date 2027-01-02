@@ -127,3 +127,34 @@ cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warning
 - CUDA 日志 `target/issue-12-audio-cpp-gpu-cuda-final.log`: 4f3a7bde3d772197bb4247fecf42f348a2a58fd591deeeB8973da994157ebed3
 
 GPU 补测替代上文“CUDA、Vulkan 未验证”的历史状态；模型资产、原生停止/进度缺口及生产接入边界不变。
+
+### Vulkan 专用显存事实专项调查（10:22）
+
+**结论：** 不从 Vulkan heap 预算推导整卡专用显存，也不创建另一份分配账本。Windows WDDM 可提供跨推理 API 的单一设备事实来源，方案已通过独立原生诊断，尚未接入生产实现。
+
+1. `vulkaninfo` 实际同一 RTX 的四个 heap：0=16899899392 bytes（device local），1=51243307008（非 device local），2=12874416128（device local），3=3380609024（device local）。GGML 把 0、2、3 相加得 33154924544（30.88 GiB），并非板上独立存储。官方 [Vulkan 内存预算契约](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html) 把 heapBudget/heapUsage 定义为进程预算及使用量，不能替代全局同卡物理占用。直接挑最大 heap 是针对这台机器的猜测，不作为通用方案。
+2. 使用 Windows 原生 `IDXGIAdapter1::GetDesc1` 的 DedicatedVideoMemory 获取系统可用专用显存总量。两 RTX 均 16899899392 bytes（15.74 GiB，系统/驱动保留后略低于 CUDA 的 16379 MiB），核显为 134217728 bytes 专用、51243307008 bytes 共享（不能把共享当专用）。DXGI 的 `QueryVideoMemoryInfo` 是当前进程的预算和使用量，外部 CUDA 分配时本诊断仍得到 CurrentUsage=0，不能用于整卡已占用事实。[Microsoft DXGI_ADAPTER_DESC1](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1)；[QueryVideoMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo)。
+3. 原生 `D3DKMTOpenAdapterFromLuid` + `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERADDRESS)` 将 DXGI LUID 精确关联到现有 GGML PCI 标识。实证 Vulkan/CUDA PCI 01:00.0 对应 LUID d0bf8289，06:00.0 对应 d0bfeb3e，两同型号卡无歧义；核显 PCI 00:02.0 对应 00014d45。Vulkan 官方也支持 [deviceLUID 关联 DXGI](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html)。[D3DKMT 地址定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapteraddress)。
+4. 原生 PDH `PdhAddEnglishCounterW` 读取 `\GPU Adapter Memory(luid_0x00000000_0x<LUID>_phys_0)\Dedicated Usage`，同一 query 两计数器，每次调度前实时 `PdhCollectQueryData` + `PdhGetFormattedCounterValue(PDH_FMT_LARGE)`。HUR 普通用户（未提权）实测成功。初次全量枚举与建立计数器约 246ms；同一 query 后续两卡读取 0.032–0.080ms（16 个实测样本）。句柄复用只保留原生查询，不缓存占用或分配事实。
+
+独立外部 CUDA 测试进程分别只在卡 0、1 分配并写入 128 MiB，9 秒后释放；观察进程未调用 cudaMalloc。实际结果（bytes）：
+
+| 场景 | PCI 01:00.0 WDDM Dedicated Usage | PCI 06:00.0 WDDM Dedicated Usage |
+| --- | ---: | ---: |
+| 静止 | 13127680 | 13127680 |
+| CUDA0 占用 | 227856384 | 13152256 |
+| 释放 | 13127680 | 13127680 |
+| CUDA1 占用 | 13152256 | 227856384 |
+| 释放 | 13127680 | 13127680 |
+
+实际目标 GPU 的 NVML usage 9→213→9 MiB，另一卡维持 9 MiB。Windows WDDM 计数包含实际外部占用和驱动上下文资源，不需要自己的权重或显存账本。调度字段可直接来自总量和实际占用的差值（非负），以 OS 的可用专用显存和已定义 80% 阈值判定；不依赖 Vulkan heap 求和。核显共享内存不属于独显 80% 语义，后续按契约决策处理。若适配器身份无法唯一对应或计数器查询失败，缺少权威事实，不伪造值。
+
+诊断仅为实验，不把独立 C++ 探针写入产品；原始 `target` 日志及 SHA-256：
+- `issue12-vulkaninfo.log` 65473434e8664a75313f13cfc84f5bb32022f085a31254fe07f8a512a1171997
+- `issue12-dxgi-facts.log` 6580053fa0bdde2c617c423747f4b66e3617f8ac638707ca70de6020b3d0cfb0
+- `issue12-vulkan-dedicated-cross-process.log` 2b3668157c08afd5c65847c3876cc4465d8a36b43ad32cec36e96ddcc0100ffa
+- `issue12-vulkan-dedicated-cross-process-1.log` 7c36b300f4af4e597dbd3f7f3bb7c75a80b8490977e4eb72ab2f5643ce482db7
+- `issue12-win-native-memory.log` 3a177f2e95b12ed32fc305498ae4380dd5416b886a3a73c122b2bfa2f2ffe72b
+- `issue12-pdh-poll-facts.log` 3807d6b7cf4b558b3bbc3d0f2896a22d0da7ff5ab6b023e4d67b6a7bafe6e9eb
+
+建议由现有底层 GGML 设备事实采集处使用同一 Windows 系统接口（同一块物理 GPU 不因 CUDA/Vulkan 后端改变资源事实）；不改调度算法，不增加业务域/服务/轮询线程。尚待业主确定本工单接入范围。
