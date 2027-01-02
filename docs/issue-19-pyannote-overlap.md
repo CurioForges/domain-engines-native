@@ -16,7 +16,7 @@
 - Vulkan RTX2000 Ada：9.351/9.630/9.225s，最大 log-score 差 0.000933。
 - CPU local-task：3.482/2.786/5.811s，最大 log-score 差 0.000308。
 - CPU local-sync：0.754/0.772/0.790s，最大 log-score 差 0.000308；同样模型原官方 pipeline CPU 短/长业务样本 0.178/0.186/0.546s（非同口径孤立窗口耗时，不能直接当精确比值）。
-因此候选实现声明 local-sync CPU（业主要求专项同口径复测，正式设备选择尚待确认，见 [专项复测报告](issue-19-iree-performance.md)），GPU 不占用，不引入虚假 VRAM 需求。IREE 的 CPU inventory 未提供可用内存事实，复用既有 CPU 0 VRAM admission；不声明虚构的内存预留值。
+因此正式资产采用 local-sync CPU（业主于 2027-01-02 21:06 确认，见 [专项复测报告](issue-19-iree-performance.md)），GPU 不占用，不引入虚假 VRAM 需求。IREE 的 CPU inventory 未提供可用内存事实，复用既有 CPU 0 VRAM admission；不声明虚构的内存预留值。
 
 转换命令（脚本已实际再执行并使用其输出完成 Kernel 验收，6068397B，SHA256 41c825771a1e34d4711519738db07b2975ccdc665161cd2398658e7d52476426）：
 

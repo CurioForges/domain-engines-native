@@ -1,6 +1,6 @@
 # #19 IREE CPU / Vulkan 同口径专项复测
 
-**结论：正式设备选择待业主确认。** 推荐现有 IREE local-sync CPU。以下数据是用户 2027-01-02 20:55 的独立专项复测，非前一次三样本探查，也非生产部署。PR #37 保持草稿。
+**结论：业主于 2027-01-02 21:06 确认正式采用 IREE local-sync CPU。**以下数据是用户 2027-01-02 20:55 的独立专项复测，非前一次三样本探查，也非生产部署。PR #37 在专项复测期间保持草稿。
 
 ## 口径与原始材料
 
@@ -57,7 +57,7 @@ Vulkan HAL IR 中 async body CFG 的8个循环，每步各有1个 queue.execute�
 
 **运行时驱动 trace 局限**：Nsight Systems 独立一次 Vulkan API profile 请求未运行，返回 “Failed to register Vulkan extension JSON file. This operation requires registry writing permissions.” 此次未申请提升、未更改注册表或全局 GPU 设置。上述 dispatch、queue、barrier、copy 是编译 IR 的确定性逻辑展开，**不是** Nsight 捕获的 vkCmdDispatch/实际驱动提交次数，也不是 GPU 物理带宽实测。若需逐项分摊 GPU、驱动调用、等待、设备内部传输的时间，需要用户允许管理员权限后单独采集 trace，不污染普通性能测量。
 
-当前两端正确性等价且所有同口径性能样本 CPU 占优，推荐 CPU；保留候选 PR 草稿，等待业主决定正式后端或补驱动 trace。无性能门槛，不修改模型、公开契约、内核、生产部署。
+当前两端正确性等价且所有同口径性能样本 CPU 占优，因此业主确认正式采用 CPU；现有候选实现不变，保留 Vulkan 实验数据和驱动 trace 的未验证边界。无性能门槛，不修改模型、公开契约、内核、生产部署。
 
 ## 原始 CSV SHA256
 
