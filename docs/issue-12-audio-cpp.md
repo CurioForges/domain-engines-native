@@ -85,3 +85,45 @@ test windows_audio_cpp_contract ... ok
 ## 未执行项
 
 本次只运行 audio.cpp 官方 CPU portable 包。CUDA、Vulkan 及其他 GGML 插件的实际执行和多设备定位未验证。未加载 #13–15 的权重，也未验证语音合成、分离输出、原生文本、具名 PCM 和自定义产物的实际模型结果。当前适配入口提供调用方驱动的事件，原生同步推送回调和批量接口尚未暴露。既有资产集成套件和 Kernel 验收未在本工单执行。底层算法精度和性能不属于本次测试。
+
+## 2027-01-02 补充：HUR 真机 GPU 适配验收
+
+独立复审在原提交 `c855719` 基础上增加纯测试 `tests/windows_audio_cpp_gpu.rs`；未改生产实现及公开处理器。Windows x64、NVIDIA 驱动 621.47（CUDA UMD 13.5）、两张 RTX 2000 Ada 16 GiB 及 Intel UHD 770。使用相同 v0.9.9 官方 C 头文件和真实 Silero VAD 样本，每种原生 DLL 包在独立测试进程中加载。分别对该包实际枚举出的每个 GPU 逐卡选择、验证原生 session 返回的设备名与请求选择器一致、完成真实推理及结果校验、释放句柄，并观察原生设备可用内存。
+
+```powershell
+gh release download v0.9.9 --repo 0xShug0/audio.cpp --pattern audio-v0.9.9-lib-windows-x64-vulkan-portable.zip --dir target
+gh release download v0.9.9 --repo 0xShug0/audio.cpp --pattern audio-v0.9.9-lib-windows-x64-cuda13.3.zip --pattern audio-v0.9.9-cudart-windows-x64-cuda13.3.zip --dir target
+Expand-Archive target/audio-v0.9.9-lib-windows-x64-vulkan-portable.zip target/audio-cpp-v0.9.9-vulkan
+Expand-Archive target/audio-v0.9.9-lib-windows-x64-cuda13.3.zip target/audio-cpp-v0.9.9-cuda13.3
+Expand-Archive target/audio-v0.9.9-cudart-windows-x64-cuda13.3.zip target/audio-cpp-v0.9.9-cudart13.3
+Get-ChildItem target/audio-cpp-v0.9.9-cudart13.3 -File -Filter '*.dll' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination target/audio-cpp-v0.9.9-cuda13.3/libs }
+# LIBCLANG_PATH 按原构建环境设置，分别启动独立测试进程。
+$env:ATELIER_AUDIO_CPP_GPU_LIBS=(Resolve-Path target/audio-cpp-v0.9.9-vulkan/libs).Path
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp_gpu -- --ignored --nocapture
+$env:ATELIER_AUDIO_CPP_GPU_LIBS=(Resolve-Path target/audio-cpp-v0.9.9-cuda13.3/libs).Path
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp_gpu -- --ignored --nocapture
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warnings
+```
+
+| 原生包 | 实际设备 | prepare | run | 实际结果 |
+| --- | --- | ---: | ---: | --- |
+| Vulkan portable | Vulkan0 Intel UHD 770 | 19.32ms | 654.52ms | 4 段，释放 |
+| Vulkan portable | Vulkan1 RTX，PCI 06:00.0 | 44.53ms | 185.46ms | 4 段，释放 |
+| Vulkan portable | Vulkan2 RTX，PCI 01:00.0 | 38.16ms | 139.84ms | 4 段，释放 |
+| CUDA 13.3 | CUDA0 RTX，PCI 01:00.0 | 2.14ms | 179.43ms | 4 段，释放 |
+| CUDA 13.3 | CUDA1 RTX，PCI 06:00.0 | 2.61ms | 57.74ms | 4 段，释放 |
+
+两种包各 1/1 通过；CUDA 日志有真实 graph warmup，进程退出前后两张卡通过 nvidia-smi 均为 9 MiB 已用；原生可用字节在 run 后从 16014901248 降至 15968763904，释放句柄后回升到 15979249664（两卡相同观测，驱动上下文仍在的进程内不要求回到基线）。运行耗时包含原生冷启动/图构建影响，非性能阈值。GPU 真实设备选择与执行通过；未重复上游算法正确性测试，未接入 #13–15，未做 GPU 流式/并发抢占的重复专项验收，本工单只验证适配层。
+
+**资源事实发现，尚未修复：** 两张 16 GiB RTX 的 CUDA 原生 total=17175150592 bytes（16379 MiB，与 nvidia-smi 的 16380 MiB 一致到 MiB 级），free=16014901248 bytes；同卡 Vulkan 原生 total=33154924544、free=32346144768 bytes，约 31 GiB 预算而非物理显存；核显还报告 free > total 且没有 PCI physical_id。固定上游 `external/ggml/src/ggml-vulkan/ggml-vulkan.cpp:16031–16056` 汇总符合条件的内存堆及 memory-budget，而 CUDA 的 `ggml-cuda.cu:5749–5752` 直接调用 cudaMemGetInfo。现有资产调度器 `src/assets/scheduler.rs:640–658` 以 total/free 计算物理显存 80% 限额，故不能直接把 Windows Vulkan 的上述预算作为该限额权威事实。本轮只记录，未改变调度器或后端实现；建议当前 NVIDIA 生产选用已验证 CUDA 包，Vulkan 的可调度资源事实需要单独明确，不以预算冒充专用显存。
+
+原始制品/日志 SHA-256：
+
+- Vulkan zip: dc7f26aae76fb0bb75e70c136e607ad21b472e71d5abb80aa5266b2ce05d8935
+- CUDA 13.3 lib zip: 6634a1fb4e8307b5875fa385bb0213dd8b7fa46dc2ce46adda5d16d580bd678d
+- CUDA 13.3 runtime zip: a93baa4b3807e32eac5aa7024fbaff2a7a4091d1b65cfac15b84e91382375c89
+- Vulkan 日志 `target/issue-12-audio-cpp-gpu-vulkan-final.log`: 3b65d49126f5a80184b4e1b9065c23806bf1a48359b0de9b174385c67d1f28c2
+- CUDA 日志 `target/issue-12-audio-cpp-gpu-cuda-final.log`: 4f3a7bde3d772197bb4247fecf42f348a2a58fd591deeeB8973da994157ebed3
+
+GPU 补测替代上文“CUDA、Vulkan 未验证”的历史状态；模型资产、原生停止/进度缺口及生产接入边界不变。
