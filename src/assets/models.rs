@@ -1,8 +1,12 @@
 //! Native model adapters for the asset catalog.
 #[cfg(feature = "audio-cpp")]
+mod index_tts25;
+#[cfg(feature = "audio-cpp")]
 mod separation;
 mod wave;
 
+#[cfg(feature = "audio-cpp")]
+pub use index_tts25::IndexTts25;
 #[cfg(feature = "audio-cpp")]
 pub use separation::AudioSeparation;
 
@@ -104,15 +108,17 @@ impl Adapter for LlamaText {
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        _route: Route,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>> {
-        self.open_observed(backend, plan, stop, &Services::default())
+        self.open_observed(backend, plan, _route, stop, &Services::default())
     }
 
     fn open_observed(
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        _route: Route,
         stop: &StopToken,
         services: &Services,
     ) -> Result<Box<dyn Context>> {
@@ -540,6 +546,7 @@ impl Adapter for WhisperAudio {
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        _route: Route,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>> {
         let device = &plan.devices[0].device;
@@ -669,9 +676,10 @@ fn segment_json(segment: &whisper::Segment) -> Value {
 }
 
 fn wave_samples(wav: &[u8]) -> Result<Vec<f32>> {
-    wave::read_pcm16(
+    wave::read_pcm(
         wav,
-        whisper::SAMPLE_RATE,
+        Some(whisper::SAMPLE_RATE),
+        false,
         &[1],
         "Whisper input expects a PCM WAV",
         "Whisper requires 16 kHz mono PCM16 WAV",

@@ -342,9 +342,10 @@ impl Adapter for Probe {
         &self,
         backend: &dyn atelier_native_backends::Backend,
         plan: &Plan,
+        route: Route,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>> {
-        let context = self.asset.open(backend, plan, stop)?;
+        let context = self.asset.open(backend, plan, route, stop)?;
         self.opened.lock().unwrap().push((
             self.description().model.clone(),
             plan.devices

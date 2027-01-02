@@ -196,6 +196,7 @@ impl Adapter for AudioSeparation {
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        _route: Route,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>> {
         let loaded = backend.load(
@@ -275,9 +276,10 @@ impl Separation {
             .as_str()
             .ok_or(Error::InvalidInput("C4 audio file"))?;
         let wav = fs::read(path).map_err(Error::InputUnreadable)?;
-        let wave = wave::read_pcm16(
+        let wave = wave::read_pcm(
             &wav,
-            self.spec.rate,
+            Some(self.spec.rate),
+            false,
             self.spec.input_channels,
             if self.spec.family == "htdemucs" {
                 "HTDemucs expects a PCM WAV"
@@ -293,7 +295,7 @@ impl Separation {
         let mut request = audio_cpp::Request::new()?;
         request.set_audio(Audio {
             samples: &wave.samples,
-            sample_rate: self.spec.rate as i32,
+            sample_rate: wave.sample_rate,
             channels: wave.channels,
         })?;
         drop(wave);

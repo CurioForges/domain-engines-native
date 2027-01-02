@@ -3,6 +3,9 @@
 #[path = "support/htdemucs.rs"]
 mod htdemucs;
 #[cfg(feature = "audio-cpp")]
+#[path = "support/indextts.rs"]
+mod indextts;
+#[cfg(feature = "audio-cpp")]
 #[path = "support/mossformer.rs"]
 mod mossformer;
 #[path = "support/whisper_large_v3.rs"]
@@ -642,6 +645,14 @@ fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
 abi::callback!(exercise, |scope, value: Value| {
     let waveform = value["data"]["waveform"].as_str().unwrap();
     #[cfg(feature = "audio-cpp")]
+    if let Some(emotion) = value["data"]["tts_emotion_reference"].as_str() {
+        let mode = value["data"]["tts_test"].as_str().unwrap_or("full");
+        return Ok(Some(abi::ok(&indextts::verify(
+            scope, waveform, emotion, mode,
+        ))?));
+    }
+
+    #[cfg(feature = "audio-cpp")]
     if let Some(stereo) = value["data"]["mossformer_stereo"].as_str() {
         return Ok(Some(abi::ok(&mossformer::verify(
             scope,
@@ -702,7 +713,7 @@ fn main() -> Result<(), abi::Error> {
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"native_log_stereo":{"type":"string"},"native_log_failures":{"type":"boolean"},"mossformer_stereo":{"type":"string"},"mossformer_wrong_rate":{"type":"string"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel","gpu_load_observation","gpu_load_records"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"native_log_stereo":{"type":"string"},"native_log_failures":{"type":"boolean"},"mossformer_stereo":{"type":"string"},"mossformer_wrong_rate":{"type":"string"},"tts_emotion_reference":{"type":"string"},"tts_test":{"enum":["full","single","stream","cancel","profiles"]},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel","gpu_load_observation","gpu_load_records"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);

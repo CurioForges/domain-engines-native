@@ -558,17 +558,18 @@ impl Core {
             .map(|gpu| backend.process_gpu_bytes(&gpu.key.physical_id))
             .collect();
         let services = &pending.call.request.services;
-        let context = match adapter.open_observed(backend, &choice.plan, stop, services) {
-            Err(Error::ResourceUnavailable) if !choice.trials.is_empty() => {
-                for trial in &choice.trials {
-                    pending
-                        .rejected_gpu_room
-                        .insert(trial.key.physical_id.clone(), trial.room);
+        let context =
+            match adapter.open_observed(backend, &choice.plan, pending.route, stop, services) {
+                Err(Error::ResourceUnavailable) if !choice.trials.is_empty() => {
+                    for trial in &choice.trials {
+                        pending
+                            .rejected_gpu_room
+                            .insert(trial.key.physical_id.clone(), trial.room);
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
-            }
-            result => result?,
-        };
+                result => result?,
+            };
         check_stop(stop)?;
         if choice.trials.is_empty() {
             return Ok(Some(context));

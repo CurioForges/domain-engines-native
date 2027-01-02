@@ -2,13 +2,14 @@
 mod output;
 
 pub use output::{
-    Audio, NativeResult, OutputArtifact, ResultView, Segment, StreamEvent, VoiceActivity,
+    Audio, NativeResult, OutputArtifact, ResultView, Segment, StreamAudio, StreamEvent,
+    VoiceActivity,
 };
 
 use crate::{
-    Artifact, ArtifactKind, Backend, Control, Delivery, Description, DeviceUse, Error, Execution,
-    Inventory, Load, Loaded, LoadedFacts, NativeOutput, Operation, Placement, Prepare, Progress,
-    Result, Selection, Stop,
+    Artifact, ArtifactKind, Backend, Callback, Control, Delivery, Description, DeviceUse, Error,
+    Event, Execution, Inventory, Load, Loaded, LoadedFacts, NativeOutput, Operation, Placement,
+    Prepare, Progress, Result, Selection, Stop,
     ggml::{Ggml, native_string, open_dll},
     native_path, options,
 };
@@ -68,8 +69,8 @@ const POLICY: Operation = operation(
 const START: Operation = operation(
     "stream-start",
     "Input::Start",
-    "()",
-    Delivery::CallerStepped,
+    "(), optional synchronous StreamAudio events",
+    Delivery::NativeCallback,
 );
 const PUSH: Operation = operation(
     "stream-push",
@@ -716,9 +717,13 @@ impl Execution for Session {
                 let request = request
                     .as_ref()
                     .map_or(null(), |request| request.raw.as_ptr());
-                check(api, "audiocpp_stream_start", unsafe {
-                    api.audiocpp_stream_start(session, request)
-                })?;
+                if control.observer.is_some() {
+                    start_stream_observed(api, session, request, control)?;
+                } else {
+                    check(api, "audiocpp_stream_start", unsafe {
+                        api.audiocpp_stream_start(session, request)
+                    })?;
+                }
                 Ok(Box::new(()))
             }
             Input::Push {
@@ -777,6 +782,69 @@ impl Execution for Session {
             }
         }
     }
+}
+
+// The pinned C ABI calls this sink synchronously while stream_start runs.
+// Never expose borrowed C event storage or retain the observer across calls.
+struct StreamCallback<'a> {
+    api: &'static raw::Api,
+    callback: Callback<'a>,
+    error: Mutex<Option<Error>>,
+}
+
+unsafe extern "C" fn stream_audio_callback(
+    event: *const raw::audiocpp_event,
+    data: *mut std::ffi::c_void,
+) {
+    let context = unsafe { &*data.cast::<StreamCallback<'_>>() };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match unsafe { output::copy_event_audio(context.api, event) } {
+            Ok(Some(audio)) => context.callback.emit(Event::Output(&audio)),
+            Ok(None) => {}
+            Err(error) => {
+                context.error.lock().unwrap().get_or_insert(error);
+            }
+        }
+    }));
+    if caught.is_err() {
+        context
+            .callback
+            .panicked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn start_stream_observed(
+    api: &'static raw::Api,
+    session: *mut raw::audiocpp_session,
+    request: *const raw::audiocpp_request,
+    control: Control<'_>,
+) -> Result<()> {
+    let mut context = StreamCallback {
+        api,
+        callback: Callback::new(control),
+        error: Mutex::new(None),
+    };
+    check(api, "audiocpp_stream_set_event_callback", unsafe {
+        api.audiocpp_stream_set_event_callback(
+            session,
+            Some(stream_audio_callback),
+            (&mut context as *mut StreamCallback<'_>).cast(),
+        )
+    })?;
+    let result = check(api, "audiocpp_stream_start", unsafe {
+        api.audiocpp_stream_start(session, request)
+    });
+    // Clear before the stack context expires, including the native-error path.
+    check(api, "audiocpp_stream_clear_event_callback", unsafe {
+        api.audiocpp_stream_set_event_callback(session, None, null_mut())
+    })?;
+    result?;
+    context.callback.finish()?;
+    if let Some(error) = context.error.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(())
 }
 
 struct Options<'a> {

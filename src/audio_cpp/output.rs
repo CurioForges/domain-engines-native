@@ -13,6 +13,37 @@ pub struct Audio<'a> {
     pub channels: i32,
 }
 
+pub struct StreamAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: i32,
+    pub channels: i32,
+}
+
+impl StreamAudio {
+    pub fn as_audio(&self) -> Audio<'_> {
+        Audio {
+            samples: &self.samples,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+    }
+}
+
+pub(super) unsafe fn copy_event_audio(
+    api: &raw::Api,
+    event: *const raw::audiocpp_event,
+) -> Result<Option<StreamAudio>> {
+    let view = ResultView {
+        api,
+        raw: unsafe { api.audiocpp_event_as_result(event) },
+    };
+    Ok(view.audio()?.map(|audio| StreamAudio {
+        samples: audio.samples.to_vec(),
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+    }))
+}
+
 impl Audio<'_> {
     pub(super) fn frames(&self) -> Result<usize> {
         let channels = usize::try_from(self.channels)
