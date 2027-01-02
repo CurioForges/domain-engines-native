@@ -3,6 +3,9 @@ name = "atelier-native-backends"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+audio-cpp = []
+
 [dependencies]
 libloading = "0.8.9"
 serde_json = "1"

@@ -1,5 +1,7 @@
 //! Internal native execution contract for the model-asset scheduler.
 pub mod assets;
+#[cfg(feature = "audio-cpp")]
+pub mod audio_cpp;
 pub mod iree;
 pub mod llama;
 pub mod whisper;
@@ -141,6 +143,7 @@ pub enum Delivery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     File,
+    Directory,
     OrderedFileParts,
     Bytes,
 }
@@ -206,6 +209,7 @@ pub struct Description {
 #[derive(Clone, Copy)]
 pub enum Artifact<'a> {
     File(&'a Path),
+    Directory(&'a Path),
     Files(&'a [PathBuf]),
     Bytes(&'a [u8]),
 }
