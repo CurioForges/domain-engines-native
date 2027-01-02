@@ -15,13 +15,13 @@ fn main() {
     for (engine, function_re, type_re, var_re) in [
         (
             "llama",
-            "llama_(backend_init|supports_(mmap|mlock)|max_devices|model_(default_params|load_from_(file|splits)|free|size|get_vocab|has_(encoder|decoder)|n_(embd|cls_out))|context_default_params|init_from_model|free|vocab_(n_tokens|is_eog)|tokenize|token_to_piece|encode|decode|synchronize|set_abort_callback|get_(logits_ith|embeddings_ith|embeddings_seq|memory)|memory_clear|pooling_type|n_batch|sampler_(init_greedy|init_dist|sample|free))",
+            "llama_(log_set|backend_init|supports_(mmap|mlock)|max_devices|model_(default_params|load_from_(file|splits)|free|size|get_vocab|has_(encoder|decoder)|n_(embd|cls_out))|context_default_params|init_from_model|free|vocab_(n_tokens|is_eog)|tokenize|token_to_piece|encode|decode|synchronize|set_abort_callback|get_(logits_ith|embeddings_ith|embeddings_seq|memory)|memory_clear|pooling_type|n_batch|sampler_(init_greedy|init_dist|sample|free))",
             "llama_(split_mode|pooling_type|flash_attn_type)|ggml_type",
             "LLAMA_.*",
         ),
         (
             "whisper",
-            "whisper_(context_default_params|init_from_(file|buffer)_with_params_no_state|init_state|free(_state)?|is_multilingual|model_ftype|n_vocab|full_(default_params|with_state|n_segments_from_state|lang_id_from_state|get_segment_(t0|t1|text|speaker_turn_next)_from_state|n_tokens_from_state|get_token_data_from_state))",
+            "whisper_(log_set|context_default_params|init_from_(file|buffer)_with_params_no_state|init_state|free(_state)?|is_multilingual|model_ftype|n_vocab|full_(default_params|with_state|n_segments_from_state|lang_id_from_state|get_segment_(t0|t1|text|speaker_turn_next)_from_state|n_tokens_from_state|get_token_data_from_state))",
             "whisper_(sampling_strategy|alignment_heads_preset)",
             "WHISPER_SAMPLE_RATE",
         ),

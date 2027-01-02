@@ -4,6 +4,7 @@ pub mod assets;
 pub mod audio_cpp;
 pub mod iree;
 pub mod llama;
+pub mod native_log;
 pub mod whisper;
 
 mod ggml;

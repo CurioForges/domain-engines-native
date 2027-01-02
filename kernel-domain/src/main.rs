@@ -184,6 +184,7 @@ fn main() -> Result<(), atelier_native::Error> {
         .htdemucs_q8_0
         .as_ref()
         .map(|demucs| demucs.libs.clone());
+    atelier_engines_domain::install_native_logs()?;
     let (catalog, profile) = deployment.catalog()?;
     #[cfg(feature = "audio-cpp")]
     if let Some(libs) = audio_libs {

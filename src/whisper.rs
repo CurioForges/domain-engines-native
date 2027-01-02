@@ -87,6 +87,7 @@ impl Whisper {
         let library = open_dll(&directory, "atelier-whisper-whisper.dll")?;
         let api = unsafe { raw::Api::from_library(library) }
             .map_err(|err| Error::native("whisper.cpp C ABI", None, err.to_string()))?;
+        unsafe { api.whisper_log_set(Some(native_log_callback), std::ptr::null_mut()) };
         let ggml = Ggml::open(&directory, "whisper")?;
         Ok(Self(
             RUNTIME.get_or_init(|| Runtime {
@@ -559,4 +560,12 @@ unsafe extern "C" fn encoder_begin(
     data: *mut c_void,
 ) -> bool {
     !unsafe { run_abort(data) }
+}
+
+unsafe extern "C" fn native_log_callback(
+    level: raw::ggml_log_level,
+    text: *const std::ffi::c_char,
+    _: *mut std::ffi::c_void,
+) {
+    unsafe { crate::native_log::callback("whisper.cpp", level, text) };
 }

@@ -31,6 +31,7 @@ pub enum Observation<'a> {
         committed_bytes: u64,
         admitted: bool,
     },
+    NativeLog(crate::native_log::Record),
     LoadFraction(f32),
     RunPercent(i32),
 }
@@ -47,6 +48,13 @@ pub struct Services {
 }
 
 impl Services {
+    pub(crate) fn log_scope(&self) -> crate::native_log::Scope {
+        crate::native_log::scoped(self.observe.clone().map(|observer| {
+            Arc::new(move |record| observer(Observation::NativeLog(record)))
+                as Arc<crate::native_log::Sink>
+        }))
+    }
+
     pub fn observe(&self, event: Observation<'_>) {
         if let Some(observe) = &self.observe {
             observe(event);
