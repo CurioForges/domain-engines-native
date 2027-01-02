@@ -114,3 +114,68 @@ cargo test --release --locked --offline --test windows_assets -- --ignored --noc
 ## 未执行项
 
 CUDA 和 Vulkan 完成了原生资源探针，未在 Kernel 中调度 HTDemucs。未执行长音频资源峰值验证、其他精度或检查点、多卡分离、其他操作系统及算法准确率或性能基准。原生推理中断和流式增量没有对应的已声明能力。没有进行生产切换。
+
+## 12:06 GPU 准入追查
+
+追查从 PR #29 的 `5b12cb42f13a3ee37f4ab38e5dee5768e1298ad6` 开始。远端主干为 `e4f0794eddbf5c19f326b102ce6e67c3e9bc0f11`。按业主决定，核实固定版实际分配后再判断 GPU 是否可接入。 [业主决定](https://github.com/CurioForges/domain-engines-native/issues/13#issuecomment-8298467088)
+
+### 源码与分配边界
+
+- 会话构造通过 `HTDemucsGraph::rebuild` 分配权重、常量和 GGML 图缓冲。公开 `audiocpp_session_prepare` 调用 `HTDemucsSession::prepare`，仅检查输入采样率、声道并标记就绪。`audiocpp_session_run` 仍重新执行该输入校验，再调用实际分离。 [固定图的分配](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/src/models/demucs/pipeline.cpp#L1397-L1410) · [模型准备](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/src/models/demucs/session.cpp#L149-L168) · [C ABI 调用顺序](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/src/capi/audiocpp.cpp#L772-L809)
+- 两个 GGML GPU 后端的 `graph_plan_create`、`graph_plan_update`、`graph_plan_compute` 都为空。通用 `ggml_backend_sched_reserve` 只预备 GGML 图张量分配器。CUDA 在执行算子时扩充同一上下文的 VMM 池，Vulkan 在记录、提交执行命令期间扩充缓冲。固定 C ABI 没有独立准备这些执行资源的入口，也没有在实际设备分配前向调用方交付精确需求和等待准入的回调。 [CUDA VMM 池](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/external/ggml/src/ggml-cuda/ggml-cuda.cu#L524-L571) · [CUDA 图接口](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/external/ggml/src/ggml-cuda/ggml-cuda.cu#L5516-L5533) · [Vulkan 图接口](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/external/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L15969-L15985) · [GGML 张量分配器预备](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/external/ggml/src/ggml-backend.cpp#L2027-L2044)
+- #4 在 `Adapter::open` 返回后释放串行分配门，之后可放行其他普通任务和会话。现有实现没有执行中重新进入分配门的入口。一次较大的计划数字、把整个 `run` 放到该门内、或给 C API 另加一层调用包装都无法满足本轮同时要求的真实设备准入与并行执行。Windows `SetVideoMemoryReservation` 提供最小工作集提示，无法替代同一原生上下文持有的执行资源。 [现行适配约定](../src/assets.rs) · [现行调度代码](../src/assets/scheduler.rs) · [#4 决策](https://github.com/CurioForges/domain-engines-native/issues/4) · [Windows DXGI 文档](https://learn.microsoft.com/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info)
+
+### Windows 真实分配观测
+
+同一主机、同一固定权重、同一物理卡 `0000:01:00.0`（`CUDA0`、`Vulkan2`，LUID `00000000:d0bf8289`）。原生探针通过官方 `audiocpp_session_create` 建立 session、复用同一请求显式调用 `audiocpp_session_prepare`、执行一次 `audiocpp_session_run`。输入是一秒 44.1 kHz PCM 测试信号，逐次记录系统 WDDM 专用显存及 `IDXGIAdapter3::QueryVideoMemoryInfo` 当前进程本地显存。`run` 内的进程读数是采样峰值，瞬时更高值仍可能出现在采样之间。 [Windows 资源事实的实现](../src/windows_gpu.rs)
+
+| 阶段 | CUDA 系统剩余 / 进程使用（字节） | Vulkan 系统剩余 / 进程使用（字节） |
+| --- | ---: | ---: |
+| 加载权重前 | 16,768,499,712 / 117,440,512 | 16,886,771,712 / 0 |
+| 会话创建后 | 16,223,236,096 / 662,700,032 | 16,431,132,672 / 451,784,704 |
+| 显式 `prepare` 后 | 16,223,236,096 / 662,700,032 | 16,431,132,672 / 451,784,704 |
+| `run` 内进程采样峰值 | — / 719,323,136 | — / 586,526,720 |
+| `run` 后 | 16,166,604,800 / 719,323,136 | 16,296,046,592 / 586,526,720 |
+| 释放原生句柄后 | 16,755,904,512 / 130,023,424 | 16,865,370,112 / 18,329,600 |
+
+CUDA 系统剩余与进程使用分别变化 56,631,296 字节。NVTX 标记之间 `prepare` 无 CUDA 分配事件。首次 `run` 首个 GPU kernel 启动后，Nsight 记录 5 笔 `Device` 分配合计 42,075,136 字节，其中两次 VMM 各增加 16,777,216 字节。可关联到两个 `cuMemCreate`、两个 `cuMemMap` 和三个 `cudaMalloc` 调用。另有 `Device Static` 事件。CUDA API 记录与 WDDM 驻留口径不同，这些数字不作为资产计划上限。Vulkan 在 `run` 内记录 X/Y 工作缓冲扩容，日志最大的 Y 分配请求为 115,605,504 字节。系统剩余减少 135,086,080 字节，同一进程增加 134,742,016 字节。两次 `run` 均返回 4 个具名轨道。释放后进程读数明显下降，仍有驱动级占用，探针退出后 `nvidia-smi` 显示两卡均回到 9 MiB、0% 利用率。
+
+本轮命令在 CPU 验收同一 Windows 环境运行，CUDA 使用本机 Nsight Systems `2025.6.3`。临时探针源码、CUDA SQLite 查询汇总 `cuda-phased-allocator.json` 和原始证据保存在 `target/issue-13-gpu-admission/`。构建使用仓库从官方头文件生成的 `audio-cpp.rs`，没有重定义 C ABI。第一份 CUDA trace 的 Nsight CLI 未捕获应用控制台，带 NVTX 的正式记录同时写出 `cuda-phases.log`。
+
+```powershell
+$diag = (Resolve-Path target/issue-13-gpu-admission).Path
+$env:TEMP = Join-Path $diag 'temp'
+$env:TMP = $env:TEMP
+$env:ISSUE13_AUDIOCPP_BINDINGS = (Get-ChildItem target/release/build -Recurse -Filter audio-cpp.rs | Select-Object -First 1).FullName
+$env:ISSUE13_PCI = '0000:01:00.0'
+Copy-Item -LiteralPath "$diag/probe.rs" -Destination tests/issue13_gpu_admission_probe.rs
+cargo test --release --locked --offline --features audio-cpp --test issue13_gpu_admission_probe --no-run
+$probe = (Get-ChildItem target/release/deps -Filter 'issue13_gpu_admission_probe-*.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+$nsys = 'C:/Program Files/NVIDIA Corporation/Nsight Systems 2025.6.3/target-windows-x64/nsys.exe'
+$env:ISSUE13_DRIVER = 'CUDA'
+$env:ATELIER_AUDIO_CPP_GPU_LIBS = (Resolve-Path target/audio-cpp-v0.9.9-cuda13.3/libs).Path
+$env:ISSUE13_NVTX_DLL = 'C:/Program Files/NVIDIA Corporation/NvToolsExt/bin/x64/nvToolsExt64_1.dll'
+$env:ISSUE13_PHASE_LOG = "$diag/cuda-phases.log"
+& $nsys profile --trace=cuda,cublas,nvtx --sample=none --cpuctxsw=none --cuda-memory-usage=true --force-overwrite=true --output "$diag/cuda-phased" $probe --nocapture
+& $nsys export --type=sqlite --force-overwrite=true --output "$diag/cuda-phased.sqlite" "$diag/cuda-phased.nsys-rep"
+$env:ISSUE13_DRIVER = 'Vulkan'
+$env:ATELIER_AUDIO_CPP_GPU_LIBS = (Resolve-Path target/audio-cpp-v0.9.9-vulkan/libs).Path
+Remove-Item Env:ISSUE13_NVTX_DLL,Env:ISSUE13_PHASE_LOG -ErrorAction SilentlyContinue
+$env:GGML_VK_MEMORY_LOGGER = '1'
+& $probe --nocapture *> "$diag/vulkan.log"
+```
+
+| 原始证据 | SHA-256 |
+| --- | --- |
+| `cuda-phases.log` | `5ef704fb99eef452523e31c8fc07031e12fa1a7801fd7b526a650436b6646a16` |
+| `cuda-phased.nsys-rep` | `6aa35a7b7624ac8e88af3a1cf516b1420d92a7d32056fcc8896ecd6639b93d08` |
+| `cuda-phased.sqlite` | `6ffc126686b11576b6d1e052c9fcc86041ca569465bf56f869c2f8c3870784a8` |
+| `vulkan.log` | `b315d0eee661e0afb57c11cdb90f9f27e961bd74dd877fb2f22e46e9db24ac57` |
+
+### 待决定的最小变更
+
+优先补原生后端能力。由 audio.cpp/GGML 对选定 GPU 和固定模型图提供两步原生接口，先给出可核实的执行占用需求，再在同一 native session 和实际 allocator 中建立并持有完整工作区。现有 `Adapter::open` 在串行分配段内调用准备接口，并在取得确证后交还分配门。随后真正分离只执行一次。接口必须覆盖算子池、库工作区和首次驱动分配；如后端无法给出完整保证，仍然没有 GPU 方案。此路径保留 #4 的现有准入和优先级。
+
+若原生侧只能在开始执行后揭示精确需求，需要由原生分配边界提供分配前的可阻塞请求，再由 #4 明确定义运行中再次准入，复用现有逐卡 WDDM 事实和原有 80% 规则。CUDA 轨迹显示分配发生在首个 kernel 之后，即使在 `run` 前加一次准入也不足以实现此路径。此方案涉及运行通知、等待及释放语义，须经业主确认。
+
+本轮只提交技术证据和最小设计。CPU 普通单次继续采用上一轮独立 Kernel 验收结果。未启用 CUDA/Vulkan 的 Kernel 调度，未执行 GPU C4 和单卡并发准入验收。没有改变引擎调度、公开 handler 或生产配置。
