@@ -2,7 +2,7 @@
 
 实现及验收探针提交 `919f0f63dd419c09ca029b2f9e7197d0fe35ee85`，主干基线 `e4f0794eddbf5c19f326b102ce6e67c3e9bc0f11`，交付分支 `feat/issue-13-htdemucs`。 [工单 #13](https://github.com/CurioForges/domain-engines-native/issues/13) · [草稿 PR #29](https://github.com/CurioForges/domain-engines-native/pull/29)
 
-最新准入实现和 Windows 复验见文末的 [显存承诺与弹性准入](#1248-与-124957-显存承诺与弹性准入)。前两轮的 CPU 验收及 GPU 原生证据保留在各轮记录中。
+最新 GPU 接入和 Windows 复验见文末的 [实际加载确认与缓存](#1317-与-1318-实际加载确认与缓存)。历史 CPU 验收、GPU 原生探针和显存承诺的记录保留在各轮记录中。
 
 ## 权重与许可证
 
@@ -231,3 +231,84 @@ cargo test --release --locked --offline --features audio-cpp --test windows_audi
 | 独立实例 `handlers.json` | `957ac992088cfa9e693f46b6ae571ffaa11c5e2ce13dbc6c16e6ca5e580bc2d8` |
 
 未执行 HTDemucs GPU 的 Kernel C4 四轨及该资产的 GPU 并发验收。同卡准入测试使用真实 llama.cpp 上下文和显式的测试承诺。未验证可归因的部分兑现或原生运行中二次准入。无合并、发布或生产切换。
+
+## 13:17 与 13:18 实际加载确认与缓存
+
+基于 `84303c29f2e74aa77acf8a04194aab22393e2733` 实现 GPU 实际加载确认。实现提交为 `10b6462e1140b256a888d50e9092daca8f9a584f`，WDDM 发布延迟修正及最终实测代码为 `f607f8e0e2d331ea4f4e0c1bad12dafa833e119d`。 [#4 实际加载定案](https://github.com/CurioForges/domain-engines-native/issues/4#issuecomment-8299631759) · [#13 初始化需求缓存定案](https://github.com/CurioForges/domain-engines-native/issues/13#issuecomment-8299648789)
+
+### 实现和部署
+
+- `DeviceDemand` 可声明加载前未知的 GPU 初始需求。现有 `Scheduler` 在串行分配段中按 WDDM 物理设备身份、当前余量和有效显存承诺选择候选卡，在同一线程实际装载。只有重新核验通过才交还分配门和执行。通用任务依旧按有效余量排序并使用逐卡 80% 新增准入线。标准任务沿用实际容量和每卡标准槽。
+- 加载后的专用显存超线，或者接近边界且全卡计数尚不能确认进程已观测到的显存增长时，释放刚建立的上下文。请求回到原优先级队首，只有对应物理卡的有效余量改善才在该卡重试。其他可行的物理卡仍按既有策略选择。准入中的不完整 WDDM 数据按实际诊断失败，固定 C ABI 的明确设备缓冲分配失败进入资源等待，其他原生错误原样终结。在已有串行段内最多复读一次 WDDM，复读沿用现有 250 ms 资源刷新间隔。
+- 同一代际内，单独装载时可归因的正向 DXGI 进程显存差值，在通过 WDDM 准入后用作下次同配置的初始预测。键由代际内唯一的模型与固定资产部署、驱动、物理 PCI 身份及容量组成。其他活跃租用存在时，进程总差值无法按任务分开，该次不更新预测。配置更新由 Kernel 启动新代际，同时得到新缓存。每次命中后仍实际完成原生装载并复核 WDDM，普通结束释放权重和原生上下文。已有运行任务可自然增长，80% 检查只发生在新增准入。 [调度实现](../src/assets/scheduler.rs) · [进程显存观测](../src/windows_gpu.rs)
+- `htdemucs_q8_0.device` 为部署选项，可显式选 `cuda` 或 `vulkan`，缺省仍为 `cpu`。GPU 使用对应的固定 audio.cpp v0.9.9 官方包及模型原生权重转换默认值。`cpu` 沿用四线程 F32 运行配置。没有自动切换设备。29 项公开入口、C4 对象和资产单次业务能力保持原契约。
+
+```json
+{
+  "htdemucs_q8_0": {
+    "gguf": "G:/fixtures/htdemucs-q8_0.gguf",
+    "libs": "G:/native/audio-cpp-v0.9.9-cuda13.3/libs",
+    "device": "cuda"
+  }
+}
+```
+
+### 最终实测
+
+Windows 11 26H2 x64 `26300.10251`、Core i5-13600K、双 RTX 2000 Ada、驱动 `621.47`、Rust `1.97.1`、WinFsp `2.2.26323`。各能力用 `G:\Development` 下隔离的官方 Kernel v0.1.1 实例验收，Rust 绑定和 DLL 来自官方包。本轮 C4 输入沿用上文固定真语音信号和两份 WAV，模型权重仍是 `955717e8` Q8_0。设备限定环境变量仅用于隔离验证，生产选卡继续用实时 WDDM。
+
+| 用例与独立实例尾号 | 通过的实际检查 |
+| --- | --- |
+| CUDA 四轨 `4640a9a0` | 29 项注册，PCI `0000:01:00.0`，单声道和双声道各四个正式 C4 WAV，均为 44,100 Hz、1,000 ms，探针重新打开每轨并核验实际字节及声道。首次预测为空，实际初始观测为 `545,259,520` 字节。随后同配置以该值预测，再次实际加载并通过 WDDM 确认。双声道 0.995 s，单声道 0.586 s。 |
+| Vulkan 同卡并发 `66379c58` | PCI `0000:06:00.0` 上两个调用的资源分配日志均先于任一结算，两个调用各交付四轨。首次预测为空，实际观测 `451,784,704` 字节。随后请求使用该预测。另一任务活跃时，该次不归因进程显存差值。后一项实际准入时系统可用 `15,962,640,384` 字节。 |
+| CUDA 拒绝与排队 `ba0e542c` | 同卡独立进程在试加载前造成专用显存占用 `13,333,037,056` 字节。新上下文加载后，WDDM 实际占用达到 `13,958,791,168` 字节，高于通用准入线 `13,519,919,513`。上下文释放，权威消息 ID `…00000020` 重新排队并成功取消。一条试加载核验日志，无执行放行。 |
+| Vulkan 发布延迟与排队 `4c11aeb9` | 压力下首次实际读取的全卡占用仍是 `13,408,665,600` 字节，进程已观测到 `451,784,704` 字节增长，超过开始时能用的准入余量。最初实现曾把该次错误放行，失败回执和日志保存在 `Engine13-Confirm-vulkan-pressure-142aa73b`。最终构建保留串行门复读，仍无法确认显存已计入后回收，原消息 `…00000020` 排队并取消。跨两个资源刷新周期仅一次试加载。 |
+| 非资源错误 `442327de` | 配置指向不存在的 GGUF，正式结果 `execution_failed` / `asset_execution_failed`，携带 `audiocpp_model_load` 状态 3 和原生诊断。 |
+| 配置更新 `beca5163` | 同一隔离 Kernel 中 `control update engines --spec` 将进程 PID `169204` 的 CUDA 部署切到 PID `153192` 的 Vulkan 部署。新代际首次预测为空，实测重新取得 `451,784,704` 字节，其后按新观测预测。更新前后正式 C4 四轨成功。 |
+| CPU 回归 `a613b76e` | 单双声道各四轨，29 项注册，排队取消、未支持模式回执和媒体元数据通过。双声道 7.423 s，单声道 7.596 s。 |
+
+CUDA 首次确认后 WDDM 已用 `638,857,216` 字节，执行期间采样峰值 `695,488,512` 字节。两次普通调用完成后为 `106,188,800` 字节。Vulkan 两个同卡任务的采样峰值 `1,057,361,920` 字节，完成后为 `34,529,280` 字节。压力负载也实际释放，两个测试域卸载后各实例域列表为空，探针退出后两卡 `nvidia-smi` 均为 9 MiB、0%。耗时仅作为展示值。
+
+`windows_assets` 真实双 RTX 2000 Ada 回归通过（1/1，6.04 s），包括既有逐设备准入、通用与标准共存、标准槽、排队优先级、同级 FIFO、外部压力缓解、停止、会话与承诺回收。格式检查、根库 Clippy 的两种构建配置、Kernel 域 Clippy、根库测试及 Release 构建均通过。调度单元检查还验证缓存命中、驱动变化时重新试加载和相同压力下不重试。
+
+### 实际复验命令和日志
+
+使用仓库前述固定制品并设置 `LIBCLANG_PATH`。在 Visual Studio x64 Developer PowerShell 中构建本地压力探针。该探针仅调用 CUDA DLL 在空闲测试卡短期分配和释放内存，实际压力由同一物理卡的 WDDM 计数核对。PowerShell 验收驱动和压力源码保留在本地 `target`，测试运行在独立 Kernel，验收函数来自提交中的 `windows_acceptance`。
+
+```powershell
+$env:ATELIER_CLIENT = (Resolve-Path target/kernel-v0.1.1/atelier_client.dll).Path
+$env:ATELIER_NATIVE_BUILD = (Resolve-Path target/native/accelerated).Path
+cargo fmt --all -- --check
+cargo fmt --manifest-path kernel-domain/Cargo.toml --package atelier-engines-domain -- --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo test --locked --offline --features audio-cpp
+cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --release --features audio-cpp --all-targets
+cl.exe /nologo /O2 /EHsc /Fo:target/issue-13-pressure.obj /Fe:target/issue-13-pressure.exe target/issue-13-pressure.cpp
+./target/issue-13-run-confirmation.ps1 -Device vulkan -Probe pressure
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe normal
+./target/issue-13-run-confirmation.ps1 -Device vulkan -Probe parallel
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe pressure
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe non_resource_error
+./target/issue-13-run-confirmation.ps1 -Device cpu -Probe normal
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe normal -Reconfigure
+Remove-Item Env:CUDA_VISIBLE_DEVICES,Env:GGML_VK_VISIBLE_DEVICES -ErrorAction SilentlyContinue
+$env:ATELIER_TEST_GPU = '1'
+$env:ATELIER_TEST_QWEN = '1'
+cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
+```
+
+| 完整证据 | SHA-256 |
+| --- | --- |
+| CUDA 四轨 `probe.log` | `10f2652a8160a59ed32237593209fab21c1c026d22101c76daff7e1731ee2e7e` |
+| Vulkan 同卡并发 `probe.log` | `5e73cda9b114a0d858295cae6353d485e32312bcfb1d68ea3b05bddeae02e408` |
+| CUDA 压力 `probe.log` | `7e83a00fb5f6d2f3dba047339b54bb17de739c14389e84f13d1001c3fdb9234e` |
+| Vulkan 压力 `probe.log` | `0cd3edac20c056d1bf4724b28ff9d4d5598b131224b410a02aa1dbc6401ff662` |
+| 缺失权重 `probe.log` | `4100ba3cc3c726e57c13e30905624923a8d0269bbf95dbbe3df94a119132fef8` |
+| CPU 回归 `probe.log` | `81e86a305abface2869be5c07e59257c0b3159df2fde71ed0ff4d41c4702f458` |
+| 配置更新 `after-update-probe.log` | `4c56eeef7fc3b196e8d072deb6af7cc00f37d5d83a445671116a6fa200b0d961` |
+| `target/issue-13-confirm-final-checks.log` | `2e1ff8d27fb1674852a69fdae5d9ddb3edd47504aee15023db829a3ec3dfe33e` |
+| `target/issue-13-confirm-final-assets.log` | `8c7104e71ddc21f082ed258f374086a0c2ad4a5c0d96163bca14ddc75f790d4f` |
+
+本轮没有让物理显存耗尽，未验证驱动真正 OOM 时的全部错误种类。未执行 HTDemucs 多卡分片、长音频资源峰值、原生执行中中断或流式交付。没有改变公开处理器、自定义分配器、权重驻留策略或生产配置。
