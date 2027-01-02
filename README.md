@@ -30,6 +30,8 @@ Atelier next-generation native engine domain, independent Windows-first model-as
 
 `kernel-domain` 通过官方生成的 Rust C ABI 绑定运行 `engines` 域。Windows 构建、部署配置、公开入口验收命令和已知阻塞见 [#5 实施与本地验收报告](docs/issue-5-kernel-processors.md)。
 
+多语言语音转录的 `whisper/large-v3-q5_0` 部署配置、权重及复验步骤见 [#11 Whisper Large-v3 验收报告](docs/issue-11-whisper-large-v3.md)。
+
 ## Windows x86_64 构建
 
 在 x64 Visual Studio Developer PowerShell 7 中运行。需要 Rust MSVC 工具链、CMake、Ninja 和 LLVM 的 `libclang.dll`。如 LLVM 未在搜索路径上，把 `LIBCLANG_PATH` 设为其目录。Cargo 生成与固定头文件匹配的 C ABI 绑定。项目直接使用 llama.cpp/whisper.cpp DLL 和 IREE 的静态运行库。

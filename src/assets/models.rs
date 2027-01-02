@@ -1,7 +1,7 @@
 //! Native model adapters for the asset catalog.
 use super::{
-    Adapter, Context, Description, DeviceDemand, Emit, Error, Observation, Plan, Result, RunError,
-    Services, Source, scheduler::check_stop,
+    Adapter, Business, Capability, Context, Delivery, Description, DeviceDemand, Emit, Error,
+    Observation, Plan, Result, Route, RunError, Services, Source, scheduler::check_stop,
 };
 use crate::{
     Backend, Control, Device, DeviceUse, Event, Execution, GpuOffload, Load, Loaded, OffloadSplit,
@@ -418,14 +418,94 @@ fn read_text(value: &Value) -> Result<String> {
     std::fs::read_to_string(path).map_err(Error::InputUnreadable)
 }
 
-/// Speech recognition on a CPU Whisper asset. The input prompt is the native
+/// Speech recognition on a Whisper asset. The input prompt is the native
 /// transcription hint. The adapter accepts the WAV format the backend uses.
 pub struct WhisperAudio {
     pub description: Description,
     pub source: Source,
-    pub host_bytes: u64,
+    pub placement: WhisperPlacement,
     pub model: whisper::ModelOptions,
     pub options: whisper::FullOptions,
+}
+
+pub enum WhisperPlacement {
+    Cpu { bytes: u64 },
+    Cuda { bytes: u64 },
+}
+
+impl WhisperAudio {
+    pub fn tiny_en_q5_1(source: Source) -> Self {
+        Self {
+            description: whisper_description("whisper/tiny-en-q5", "tiny.en", "Q5_1", "en"),
+            source,
+            placement: WhisperPlacement::Cpu {
+                bytes: 256 * 1024 * 1024,
+            },
+            model: whisper::ModelOptions {
+                flash_attn: Some(false),
+            },
+            options: whisper::FullOptions {
+                n_threads: Some(2),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn large_v3_q5_0(source: Source, cuda: bool) -> Self {
+        const WORKING_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+        Self {
+            description: whisper_description("whisper/large-v3-q5_0", "large-v3", "Q5_0", "auto"),
+            source,
+            placement: if cuda {
+                WhisperPlacement::Cuda {
+                    bytes: WORKING_BYTES,
+                }
+            } else {
+                WhisperPlacement::Cpu {
+                    bytes: WORKING_BYTES,
+                }
+            },
+            model: whisper::ModelOptions {
+                flash_attn: Some(cuda),
+            },
+            options: whisper::FullOptions {
+                n_threads: Some(6),
+                language: Some("auto".into()),
+                temperature_inc: Some(0.0),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn whisper_description(
+    model: &str,
+    revision: &str,
+    precision: &str,
+    language: &str,
+) -> Description {
+    let conditions = json!({
+        "audio": {"format": "WAV PCM16", "channels": 1, "sample_rate_hz": whisper::SAMPLE_RATE},
+        "language": language
+    });
+    Description {
+        model: model.into(),
+        revision: revision.into(),
+        weight_precision: precision.into(),
+        capabilities: [Delivery::Single, Delivery::Stream]
+            .into_iter()
+            .map(|delivery| Capability {
+                route: Route {
+                    business: Business::Audio,
+                    delivery,
+                },
+                session: false,
+                intent: Some("understand"),
+                conditions: Some(conditions.clone()),
+                special: None,
+            })
+            .collect(),
+    }
 }
 
 impl Adapter for WhisperAudio {
@@ -438,13 +518,20 @@ impl Adapter for WhisperAudio {
     }
 
     fn plans(&self, devices: &[Device]) -> Vec<Plan> {
+        let (selection, bytes) = match self.placement {
+            WhisperPlacement::Cpu { bytes } => (DeviceUse::Host, bytes),
+            WhisperPlacement::Cuda { bytes } => (DeviceUse::Offload, bytes),
+        };
         devices
             .iter()
-            .filter(|device| device.selection == DeviceUse::Host)
+            .filter(|device| {
+                device.selection == selection
+                    && (selection == DeviceUse::Host || device.driver == "CUDA")
+            })
             .map(|device| Plan {
                 devices: vec![DeviceDemand {
                     device: device.id.clone(),
-                    bytes: self.host_bytes,
+                    bytes,
                 }],
                 split: None,
             })
