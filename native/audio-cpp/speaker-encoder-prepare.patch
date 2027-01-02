@@ -1,0 +1,35 @@
+diff --git a/src/community_models/speaker_encoders/session.cpp b/src/community_models/speaker_encoders/session.cpp
+index 561f3f8..fb9cd92 100644
+--- a/src/community_models/speaker_encoders/session.cpp
++++ b/src/community_models/speaker_encoders/session.cpp
+@@ -37,6 +37,15 @@ class Session final : public runtime::RuntimeSessionBase, public runtime::IOffli
+     void prepare(const runtime::SessionPreparationRequest & request) override {
+         runtime::validate_spec_backed_request_options(request.options, request.option_arrays, *contract_,
+                                                       family());
++        auto & exec = execution_context();
++        if (!encoder_) {
++            auto store = std::make_unique<core::BackendWeightStore>(exec.backend(), exec.backend_type(), family(), 2 << 20);
++            auto encoder = family() == "redimnet" ? bind_redimnet(*store, *model_->source, exec.backend_type())
++                                                  : bind_wespeaker(*store, *model_->source);
++            store->upload();
++            weights_ = std::move(store);
++            encoder_ = std::move(encoder);
++        }
+         mark_prepared();
+     }
+     runtime::TaskResult run(const runtime::TaskRequest & request) override {
+@@ -56,14 +65,6 @@ class Session final : public runtime::RuntimeSessionBase, public runtime::IOffli
+         auto & exec = execution_context();
+         ggml_context_ptr ctx(ggml_init({8 << 20, nullptr, true}));
+         auto c = ctx.get();
+-        if (!encoder_) {
+-            auto store = std::make_unique<core::BackendWeightStore>(exec.backend(), exec.backend_type(), family(), 2 << 20);
+-            auto encoder = family() == "redimnet" ? bind_redimnet(*store, *model_->source, exec.backend_type())
+-                                                  : bind_wespeaker(*store, *model_->source);
+-            store->upload();
+-            weights_ = std::move(store);
+-            encoder_ = std::move(encoder);
+-        }
+         ModuleBuildContext build{c, nullptr, exec.backend_type(), true};
+         const auto data = encoder_->features(mono);
+         const auto width = encoder_->feature_width;
