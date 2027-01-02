@@ -13,6 +13,7 @@ use std::{
 };
 
 type OpenRegistry = dyn Fn(Option<&str>) -> crate::Result<Registry> + Send + Sync;
+const RESOURCE_REFRESH: Duration = Duration::from_millis(250);
 
 pub struct Request {
     /// The kernel-assigned delivery ID, supplied by the processor.
@@ -402,11 +403,7 @@ impl Core {
                 Ok(Some(choice)) => choice,
                 Ok(None) => {
                     // External users can free memory without notifying this process.
-                    state = self
-                        .notify
-                        .wait_timeout(state, Duration::from_millis(250))
-                        .unwrap()
-                        .0;
+                    state = self.notify.wait_timeout(state, RESOURCE_REFRESH).unwrap().0;
                     continue;
                 }
                 Err(error) => {
@@ -543,13 +540,7 @@ impl Core {
         let before: Vec<_> = choice
             .trials
             .iter()
-            .map(|gpu| {
-                if isolated {
-                    backend.process_gpu_bytes(&gpu.key.physical_id)
-                } else {
-                    None
-                }
-            })
+            .map(|gpu| backend.process_gpu_bytes(&gpu.key.physical_id))
             .collect();
         let services = &pending.call.request.services;
         let context = match adapter.open_observed(backend, &choice.plan, stop, services) {
@@ -568,21 +559,42 @@ impl Core {
             return Ok(Some(context));
         }
 
-        let inventory = backend.devices()?;
+        let local_growth: Vec<_> = choice
+            .trials
+            .iter()
+            .zip(before)
+            .map(|(trial, before)| {
+                backend
+                    .process_gpu_bytes(&trial.key.physical_id)?
+                    .checked_sub(before?)
+                    .filter(|&bytes| bytes != 0)
+            })
+            .collect();
+        let sample = || -> Result<Vec<_>> {
+            let inventory = backend.devices()?;
+            choice
+                .trials
+                .iter()
+                .map(|trial| trial.live_memory(&inventory.devices))
+                .collect()
+        };
+        let mut memory = sample()?;
+        if choice
+            .trials
+            .iter()
+            .zip(&local_growth)
+            .zip(&memory)
+            .any(|((trial, &growth), &(_, free))| trial.unconfirmed(growth, free))
+        {
+            // A completed native load can precede the dedicated usage update in PDH.
+            thread::sleep(RESOURCE_REFRESH);
+            check_stop(stop)?;
+            memory = sample()?;
+        }
         let mut checks = Vec::new();
         let mut admitted = true;
-        for (trial, before) in choice.trials.iter().zip(before) {
+        for ((trial, growth), (total, free)) in choice.trials.iter().zip(local_growth).zip(memory) {
             let id = &trial.key.physical_id;
-            let device = inventory
-                .devices
-                .iter()
-                .find(|device| {
-                    device.physical_id.as_ref() == Some(id) && device.driver == trial.key.driver
-                })
-                .ok_or(Error::Unsupported("GPU facts after native load"))?;
-            let (Some(total), Some(free)) = (device.total_bytes, device.available_bytes) else {
-                return Err(Error::Unsupported("GPU memory facts after native load"));
-            };
             let committed = self
                 .state
                 .lock()
@@ -596,16 +608,12 @@ impl Core {
                 .saturating_add(committed)
                 .saturating_add(trial.deferred)
                 > gpu_limit(total, pending.route.business != Business::Inference)
+                || trial.unconfirmed(growth, free)
             {
                 pending.rejected_gpu_room.insert(id.clone(), trial.room);
                 admitted = false;
             }
-            let observed = before.and_then(|before| {
-                backend
-                    .process_gpu_bytes(id)?
-                    .checked_sub(before)
-                    .filter(|&bytes| bytes != 0)
-            });
+            let observed = growth.filter(|_| isolated);
             checks.push((trial, total, free, committed, observed));
         }
         check_stop(stop)?;
@@ -762,8 +770,30 @@ struct GpuLoadKey {
 struct GpuTrial {
     key: GpuLoadKey,
     predicted: Option<u64>,
+    free_before: u64,
     room: u64,
     deferred: u64,
+}
+
+impl GpuTrial {
+    fn live_memory(&self, devices: &[Device]) -> Result<(u64, u64)> {
+        devices
+            .iter()
+            .find_map(|device| {
+                (device.physical_id.as_ref() == Some(&self.key.physical_id)
+                    && device.driver == self.key.driver)
+                    .then_some(())?;
+                Some((device.total_bytes?, device.available_bytes?))
+            })
+            .ok_or(Error::Unsupported("GPU memory facts after native load"))
+    }
+
+    fn unconfirmed(&self, growth: Option<u64>, free: u64) -> bool {
+        growth.is_some_and(|bytes| {
+            bytes > self.room.saturating_sub(self.deferred)
+                && bytes > self.free_before.saturating_sub(free)
+        })
+    }
 }
 
 fn gpu_limit(total: u64, standard: bool) -> u64 {
@@ -845,6 +875,7 @@ fn choose(
                     trials.push(GpuTrial {
                         key,
                         predicted,
+                        free_before: free,
                         room,
                         deferred: demand.deferred_bytes,
                     });

@@ -60,6 +60,9 @@ fn unknown_load_uses_cache_and_retries_only_after_room_improves() {
     let empty = BTreeMap::new();
     let first = attempt(&state, &device, &empty).unwrap();
     assert_eq!(first.trials[0].predicted, None);
+    assert!(first.trials[0].unconfirmed(Some(600), 650));
+    assert!(!first.trials[0].unconfirmed(Some(600), 100));
+    assert!(!first.trials[0].unconfirmed(Some(400), 650));
     let rejected = [(FIRST.into(), first.trials[0].room)].into();
     assert!(attempt(&state, &device, &rejected).is_none());
     device.available_bytes = Some(701);
