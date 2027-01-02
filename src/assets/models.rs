@@ -1,10 +1,10 @@
 //! Native model adapters for the asset catalog.
 #[cfg(feature = "audio-cpp")]
-mod htdemucs;
+mod separation;
 mod wave;
 
 #[cfg(feature = "audio-cpp")]
-pub use htdemucs::HTDemucs;
+pub use separation::AudioSeparation;
 
 use super::{
     Adapter, Business, Capability, Context, Delivery, Description, DeviceDemand, Emit, Error,

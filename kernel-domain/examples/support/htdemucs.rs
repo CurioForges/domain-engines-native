@@ -376,6 +376,15 @@ fn gpu_check(log: &Value) -> Option<Value> {
 }
 
 fn inspect_outputs(data: &Value, channels: u16) -> Vec<Value> {
+    inspect_separated(data, 44100, channels, &["drums", "bass", "other", "vocals"])
+}
+
+pub(super) fn inspect_separated(
+    data: &Value,
+    rate: u32,
+    channels: u16,
+    expected: &[&str],
+) -> Vec<Value> {
     assert_eq!(data["capability"], CAPABILITY);
     let stems = data["result"]["stems"].as_array().unwrap();
     let mut names = BTreeSet::new();
@@ -396,7 +405,7 @@ fn inspect_outputs(data: &Value, channels: u16) -> Vec<Value> {
         assert_eq!(&bytes[8..16], b"WAVEfmt ");
         assert_eq!(&bytes[20..22], &3u16.to_le_bytes());
         assert_eq!(&bytes[22..24], &channels.to_le_bytes());
-        assert_eq!(&bytes[24..28], &44100u32.to_le_bytes());
+        assert_eq!(&bytes[24..28], &rate.to_le_bytes());
         assert_eq!(&bytes[48..52], b"data");
         let frames = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
         assert_eq!(
@@ -409,10 +418,10 @@ fn inspect_outputs(data: &Value, channels: u16) -> Vec<Value> {
         }));
         assert_eq!(stem["mime_type"], "audio/wav");
         assert_eq!(stem["channels"], channels);
-        assert_eq!(stem["sample_rate_hz"], 44100);
-        assert_eq!(stem["duration_ms"], frames * 1000 / 44100);
+        assert_eq!(stem["sample_rate_hz"], rate);
+        assert_eq!(stem["duration_ms"], frames * 1000 / rate);
     }
-    assert_eq!(stems.len(), 4);
-    assert_eq!(names, BTreeSet::from(["drums", "bass", "other", "vocals"]));
+    assert_eq!(stems.len(), expected.len());
+    assert_eq!(names, expected.iter().copied().collect());
     stems.clone()
 }
