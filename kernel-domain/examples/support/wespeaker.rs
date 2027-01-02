@@ -65,19 +65,30 @@ pub(super) fn verify(scope: u64, data: &Value) -> Value {
         let embedding = &receipt["data"]["result"]["embedding"];
         let facts = compare(embedding, &row["reference"]);
         let id = receipt["message_id"].as_str().unwrap();
-        let logs = ok(abi::logger(
-            scope,
-            "QueryLogs",
-            Some(&json!({"params":{"message_id":id,"limit":2000}})),
-        )
-        .unwrap());
-        assert!(
-            logs["logs"]
+        // Logger persistence is asynchronous. Observe the event without turning
+        // its propagation time into an inference performance threshold.
+        let log_wait = Instant::now();
+        let logs = loop {
+            let logs = ok(abi::logger(
+                scope,
+                "QueryLogs",
+                Some(&json!({"params":{"message_id":id,"limit":2000}})),
+            )
+            .unwrap());
+            if logs["logs"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|r| r["message"] == "Native engine request settled")
-        );
+            {
+                break logs;
+            }
+            assert!(
+                log_wait.elapsed() < Duration::from_secs(60),
+                "settled event not observed; evidence watchdog, not infer latency"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
         singles.push(json!({"name":row["name"],"embedding":embedding,"facts":facts,"elapsed_ms":elapsed,"logs":logs}));
     }
     // A single admitted native execution handles all clips in supplied order.

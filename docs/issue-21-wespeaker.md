@@ -32,3 +32,7 @@ python kernel-domain/examples/support/issue21_windows.py --runtime <official run
 实际原始证据见 HUR 本地测试目录 `target/issue21-wespeaker-probe`（含 native-cuda.log, native-cpu.log, reference.log, kernel-acceptance.log）及独立实例 `wespeaker-cuda.stdout`/`wespeaker-after-restart.stdout`；测试最后 profile 非空断言失败，明确保留该证据，不移除断言以假装验收通过。未测试其他非本工单设备/运行模式；不重复上游算法覆盖。
 
 常规检查已通过：根和 kernel-domain 各自无 feature / audio-cpp feature 的 `cargo clippy --all-targets -- -D warnings` 四组，`cargo test --locked --offline --features audio-cpp` 11 passed / 0 failed / 1 ignored，加既有5个硬件 fixture 集成测试未重跑；`cargo test --manifest-path kernel-domain/Cargo.toml --locked --offline --features audio-cpp` 成功（无单元测试）。两轮真实 Kernel 功能验收均通过至最后缓存断言；资源准入仍待确认。
+
+### 最终测试夹具复验
+
+第二次复跑发现 settled 日志已由生产方输出，但 Logger 尚未持久化即查询的测试竞争（`Engine21-WeSpeaker-16a1634f/kernel.stdout.log`）。仅调整验收夹具等待异步证据，不变更引擎域或内核源码/行为。最终实例 `Engine21-WeSpeaker-7c9522d1` 两轮全部功能通过（3/10/12.8秒真实端到端分别 621/138/144ms、630/133/144ms，4片段批次237/239ms）。已空闲的 CUDA1 准入时剩余16382758912 bytes / 总16899899392 bytes，实际初载观测仍 null，Kernel profile 最终两轮 count=0，保留真实失败断言。排除生产并发压力为唯一成因。最终重新 Clippy 与 release 构建通过，退出后独立实例域清单为空。候选保持草稿。
