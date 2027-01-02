@@ -3,6 +3,8 @@ mod beats;
 pub use beats::Beats;
 mod overlap;
 pub use overlap::Overlap;
+mod shas;
+pub use shas::Shas;
 #[cfg(feature = "audio-cpp")]
 mod index_tts25;
 #[cfg(feature = "audio-cpp")]

@@ -15,6 +15,8 @@ mod mossformer;
 mod nemotron;
 #[path = "support/overlap.rs"]
 mod overlap;
+#[path = "support/shas.rs"]
+mod shas;
 #[cfg(feature = "audio-cpp")]
 #[path = "support/wespeaker.rs"]
 mod wespeaker;
@@ -660,6 +662,9 @@ abi::callback!(exercise, |scope, value: Value| {
     #[cfg(feature = "audio-cpp")]
     if value["data"]["nemotron_manifest"].is_string() {
         return Ok(Some(abi::ok(&nemotron::verify(scope, &value["data"]))?));
+    }
+    if value["data"]["shas_manifest"].is_string() {
+        return Ok(Some(abi::ok(&shas::verify(scope, &value["data"]))?));
     }
     if value["data"]["overlap_manifest"].is_string() {
         return Ok(Some(abi::ok(&overlap::verify(scope, &value["data"]))?));

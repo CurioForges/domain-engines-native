@@ -2,7 +2,7 @@ use atelier_native_backends::{
     OffloadSplit,
     assets::{
         Business, Capability, Catalog, Delivery, Description, Route, Scheduler, Source,
-        models::{Beats, LlamaPlacement, LlamaText, Overlap, TextTemplate, WhisperAudio},
+        models::{Beats, LlamaPlacement, LlamaText, Overlap, Shas, TextTemplate, WhisperAudio},
     },
     llama,
 };
@@ -27,6 +27,7 @@ struct Deployment {
     whisper_large_v3_q5_0: Option<WhisperLargeV3>,
     beats_iter3_as2m_cpt2_f32: Option<BeatsDeployment>,
     pyannote_segmentation_3_f32: Option<PathBuf>,
+    shas_multilingual_f32: Option<PathBuf>,
     #[cfg(feature = "audio-cpp")]
     htdemucs_q8_0: Option<SeparationDeployment>,
     #[cfg(feature = "audio-cpp")]
@@ -185,6 +186,9 @@ impl Deployment {
             catalog.register(Overlap::f32(Source::File(vmfb)))?;
         }
         let mut profiles = BTreeMap::new();
+        if let Some(vmfb) = self.shas_multilingual_f32 {
+            catalog.register(Shas::f32(Source::File(vmfb)))?;
+        }
         if let Some(deployment) = self.beats_iter3_as2m_cpt2_f32 {
             let asset = Beats::f32(
                 Source::File(deployment.vmfb.clone()),
