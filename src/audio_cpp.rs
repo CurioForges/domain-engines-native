@@ -162,6 +162,7 @@ impl AudioCpp {
                         "incompatible C ABI",
                     ));
                 }
+                unsafe { api.audiocpp_log_set(Some(native_log_callback), std::ptr::null_mut()) };
                 let ggml = Ggml::open_with_stem(&directory, "ggml")?;
                 RUNTIME.get_or_init(|| Runtime {
                     api,
@@ -866,4 +867,12 @@ pub(crate) fn session_runtime_detail(error: &Error) -> Option<&str> {
 fn handle<T>(operation: &'static str, value: *mut T) -> Result<NonNull<T>> {
     NonNull::new(value)
         .ok_or_else(|| Error::native(operation, None, "native API returned no handle"))
+}
+
+unsafe extern "C" fn native_log_callback(
+    level: raw::audiocpp_log_level,
+    text: *const std::ffi::c_char,
+    _: *mut std::ffi::c_void,
+) {
+    unsafe { crate::native_log::callback("audio.cpp", level, text) };
 }

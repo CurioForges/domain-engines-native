@@ -1,6 +1,8 @@
 //! The engines domain hosted by the Kernel's generated Rust C ABI binding.
 mod contract;
 mod gpu_load_storage;
+mod native_logs;
+pub use native_logs::install as install_native_logs;
 
 use atelier_native as abi;
 use atelier_native_backends::assets::{self, Error, Observation, Request, Scheduler, Services};
@@ -96,6 +98,7 @@ fn run_client(host: &Host) -> Result<(), abi::Error> {
             .as_u64()
             .ok_or("missing native client handle")?;
         handle = Some(client);
+        native_logs::set_client(client);
         for definition in contract::definitions(host.scheduler.catalog()) {
             let callback = if definition["name"] == "cancel-queued" {
                 cancel
@@ -115,6 +118,7 @@ fn run_client(host: &Host) -> Result<(), abi::Error> {
             .wait_while(host.tasks.lock().unwrap(), |tasks| *tasks != 0)
             .unwrap(),
     );
+    native_logs::clear_client();
     let closed = handle
         .map(|client| abi::close(client).and_then(accepted))
         .transpose();
@@ -122,6 +126,7 @@ fn run_client(host: &Host) -> Result<(), abi::Error> {
 }
 
 abi::callback!(start, |scope, _| {
+    native_logs::start(scope);
     accepted(abi::events(scope, "SubscribeDomainEvents", None)?)?;
     let host = host()?;
     if let Some(storage) = &host.gpu_load_storage {
@@ -347,6 +352,7 @@ impl Reporter {
 
     fn observe(&self, event: Observation<'_>) {
         match event {
+            Observation::NativeLog(record) => native_logs::write(self.scope, record),
             Observation::Allocated(devices) => {
                 if let Some(fraction) = self.fractions.lock().unwrap()[0].take() {
                     self.log(

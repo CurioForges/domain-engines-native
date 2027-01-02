@@ -467,6 +467,7 @@ impl Core {
         invalidation: Option<StopToken>,
         isolated: bool,
     ) {
+        let mut log_scope = pending.call.request.services.log_scope();
         let session = pending.session.clone();
         let mut lease = Lease {
             owner: &self,
@@ -513,8 +514,10 @@ impl Core {
         };
         record.ready = true;
         drop(state);
+        drop(log_scope);
         call.finish(result);
         while let Some(mut call) = self.next_turn(session) {
+            log_scope = call.request.services.log_scope();
             lease.active = Some(call.request.message_id.clone());
             let stop =
                 StopToken::either(Some(&call.stop), invalidation.as_ref()).expect("session stop");
@@ -530,6 +533,7 @@ impl Core {
                 return;
             }
             lease.clear_message();
+            drop(log_scope);
             call.finish(result);
         }
     }

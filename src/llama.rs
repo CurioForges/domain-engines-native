@@ -123,6 +123,7 @@ impl Llama {
         let library = open_dll(&directory, "atelier-llama-llama.dll")?;
         let api = unsafe { raw::Api::from_library(library) }
             .map_err(|err| Error::native("llama.cpp C ABI", None, err.to_string()))?;
+        unsafe { api.llama_log_set(Some(native_log_callback), std::ptr::null_mut()) };
         let ggml = Ggml::open(&directory, "llama")?;
         unsafe { api.llama_backend_init() };
         // GGML registration and the DLL lifetime are process-wide.
@@ -913,4 +914,12 @@ fn array_ptr<T>(values: &[T]) -> *mut T {
     } else {
         values.as_ptr().cast_mut()
     }
+}
+
+unsafe extern "C" fn native_log_callback(
+    level: raw::ggml_log_level,
+    text: *const std::ffi::c_char,
+    _: *mut std::ffi::c_void,
+) {
+    unsafe { crate::native_log::callback("llama.cpp", level, text) };
 }

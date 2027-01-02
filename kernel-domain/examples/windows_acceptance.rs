@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+static CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const QWEN: &str = "qwen/0.5b-q4";
 const WHISPER: &str = "whisper/tiny-en-q5";
 const TEXT: &str = "engines.text-ordinary-single";
@@ -567,8 +569,100 @@ abi::callback!(start, |scope, _| {
     Ok(None)
 });
 
+#[cfg(feature = "audio-cpp")]
+fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
+    let _global = ok(abi::log(
+        CLIENT.load(std::sync::atomic::Ordering::Relaxed),
+        "warn",
+        "issue30-global-client-scope-check",
+        None,
+    )
+    .unwrap());
+
+    let speech = publish(
+        scope,
+        "log-acceptance-speech.wav",
+        &fs::read(waveform).unwrap(),
+    );
+    let separation = publish(
+        scope,
+        "log-acceptance-stereo.wav",
+        &fs::read(stereo).unwrap(),
+    );
+    let speech = json!({"intent":"understand","input":{"audio":speech,"prompt":"Transcribe this English speech accurately."}});
+    let separation = json!({"capability":"audio-separation","input":{"audio":separation}});
+    let requests = || {
+        [
+            (TEXT, QWEN, text(json!("Return only the number 4."))),
+            (AUDIO, WHISPER, speech.clone()),
+            (
+                "engines.inference-ordinary-single",
+                "htdemucs/955717e8-q8_0",
+                separation.clone(),
+            ),
+        ]
+    };
+    let normal: Vec<_> = requests()
+        .into_iter()
+        .map(|(route, model, data)| ok(infer(scope, route, model, data)))
+        .collect();
+    let barrier = std::sync::Barrier::new(3);
+    let concurrent = thread::scope(|thread_scope| {
+        // All requests use the same real parent callback, but each receives its
+        // own Kernel message scope in engines. Never fabricate child IDs.
+        let barrier = &barrier;
+        let jobs = requests().map(|(route, model, data)| {
+            thread_scope.spawn(move || {
+                barrier.wait();
+                ok(infer(scope, route, model, data))
+            })
+        });
+        jobs.map(|job| job.join().unwrap())
+    });
+    for batch in [&normal[..], &concurrent[..]] {
+        assert!(
+            batch[1]["data"]["text"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("ask not")
+        );
+        let unique = batch
+            .iter()
+            .map(|receipt| receipt["message_id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), 3);
+    }
+    json!({"normal":normal,"concurrent":concurrent})
+}
+
 abi::callback!(exercise, |scope, value: Value| {
     let waveform = value["data"]["waveform"].as_str().unwrap();
+    if value["data"]["native_log_failures"] == true {
+        let speech = publish(
+            scope,
+            "log-failure-speech.wav",
+            &fs::read(waveform).unwrap(),
+        );
+        let qwen = infer(scope, TEXT, QWEN, text(json!("Hello")));
+        let whisper = infer(
+            scope,
+            AUDIO,
+            WHISPER,
+            json!({"intent":"understand","input":{"audio":speech,"prompt":"Transcribe."}}),
+        );
+        asset_error(qwen.clone(), "asset_execution_failed");
+        asset_error(whisper.clone(), "asset_execution_failed");
+        return Ok(Some(abi::ok(&json!({"qwen":qwen,"whisper":whisper}))?));
+    }
+
+    #[cfg(feature = "audio-cpp")]
+    if let Some(stereo) = value["data"]["native_log_stereo"].as_str() {
+        return Ok(Some(abi::ok(&native_log_acceptance(
+            scope, waveform, stereo,
+        ))?));
+    }
+
     #[cfg(feature = "audio-cpp")]
     if let Some(mono) = value["data"]["htdemucs_mono_waveform"].as_str() {
         let mode = value["data"]["htdemucs_test"].as_str();
@@ -590,11 +684,12 @@ fn main() -> Result<(), abi::Error> {
     let handle = ok(abi::open(&json!({"abi":2,"domain":"issue5_probe"}))?)
         .as_u64()
         .unwrap();
+    CLIENT.store(handle, std::sync::atomic::Ordering::Relaxed);
     ok(abi::handler(
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel","gpu_load_observation","gpu_load_records"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"native_log_stereo":{"type":"string"},"native_log_failures":{"type":"boolean"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel","gpu_load_observation","gpu_load_records"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);
