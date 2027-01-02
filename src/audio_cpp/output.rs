@@ -65,6 +65,15 @@ pub struct Segment {
     pub text: String,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct SpeakerTurn {
+    pub start_sample: i64,
+    pub end_sample: i64,
+    pub speaker_id: String,
+    pub confidence: f32,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct VoiceActivity {
     pub kind: i32,
@@ -179,6 +188,33 @@ impl ResultView<'_> {
                 Ok(Segment {
                     start_sample,
                     end_sample,
+                    confidence,
+                    text: unsafe { native_string(text) },
+                })
+            })
+            .collect()
+    }
+
+    pub fn speaker_turns(&self) -> Result<Vec<SpeakerTurn>> {
+        (0..unsafe { self.api.audiocpp_result_speaker_turn_count(self.raw) })
+            .map(|index| {
+                let (mut start_sample, mut end_sample, mut speaker_id, mut confidence, mut text) =
+                    (0, 0, null(), 0.0, null());
+                check(self.api, "audiocpp_result_speaker_turn", unsafe {
+                    self.api.audiocpp_result_speaker_turn(
+                        self.raw,
+                        index,
+                        &mut start_sample,
+                        &mut end_sample,
+                        &mut speaker_id,
+                        &mut confidence,
+                        &mut text,
+                    )
+                })?;
+                Ok(SpeakerTurn {
+                    start_sample,
+                    end_sample,
+                    speaker_id: unsafe { native_string(speaker_id) },
                     confidence,
                     text: unsafe { native_string(text) },
                 })

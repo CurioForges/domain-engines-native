@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, env, fs, path::PathBuf};
 #[cfg(feature = "audio-cpp")]
 use atelier_native_backends::{
     Registry,
-    assets::models::{AudioSeparation, IndexTts25},
+    assets::models::{AudioSeparation, IndexTts25, NemotronDiarization},
     audio_cpp::AudioCpp,
 };
 
@@ -33,6 +33,8 @@ struct Deployment {
     mossformer2_ss_16k_f32: Option<SeparationDeployment>,
     #[cfg(feature = "audio-cpp")]
     indextts25_q8_0: Option<IndexTtsDeployment>,
+    #[cfg(feature = "audio-cpp")]
+    nemotron_3_diar_bf16: Option<NemotronDeployment>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +83,13 @@ struct IndexTtsDeployment {
     segment_tokens: u32,
 }
 
+#[cfg(feature = "audio-cpp")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NemotronDeployment {
+    model_dir: PathBuf,
+    libs: PathBuf,
+}
 #[cfg(feature = "audio-cpp")]
 fn auto_language() -> String {
     "auto".into()
@@ -256,6 +265,33 @@ impl Deployment {
             }
             catalog.register(asset)?;
         }
+        #[cfg(feature = "audio-cpp")]
+        if let Some(deployment) = self.nemotron_3_diar_bf16 {
+            let asset = NemotronDiarization::bf16(deployment.model_dir.clone());
+            let mut config = asset.gpu_load_config();
+            let model = config["model"].as_str().expect("asset model").to_owned();
+            let profile = (|| {
+                config["model_config_sha256"] =
+                    json!(digest(&deployment.model_dir.join("config.json"))?);
+                config["processor_config_sha256"] =
+                    json!(digest(&deployment.model_dir.join("processor_config.json"))?);
+                gpu_load_profile(
+                    &deployment.model_dir.join("model.safetensors"),
+                    &deployment.libs,
+                    &AudioDevice::Cuda,
+                    config,
+                )
+            })();
+            match profile {
+                Ok(profile) => {
+                    profiles.insert(model, profile);
+                }
+                Err(error) => {
+                    eprintln!("Cannot identify deployment for GPU load predictions: {error}")
+                }
+            }
+            catalog.register(asset)?;
+        }
         Ok((catalog, profiles))
     }
 }
@@ -307,6 +343,7 @@ fn main() -> Result<(), atelier_native::Error> {
             deployment.htdemucs_q8_0.as_ref().map(|m| &m.libs),
             deployment.mossformer2_ss_16k_f32.as_ref().map(|m| &m.libs),
             deployment.indextts25_q8_0.as_ref().map(|m| &m.libs),
+            deployment.nemotron_3_diar_bf16.as_ref().map(|m| &m.libs),
         ]
         .into_iter()
         .flatten()
