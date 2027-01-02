@@ -256,6 +256,7 @@ pub trait Adapter: Send + Sync + 'static {
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        route: Route,
         stop: &StopToken,
     ) -> Result<Box<dyn Context>>;
 
@@ -263,10 +264,11 @@ pub trait Adapter: Send + Sync + 'static {
         &self,
         backend: &dyn Backend,
         plan: &Plan,
+        route: Route,
         stop: &StopToken,
         _services: &Services,
     ) -> Result<Box<dyn Context>> {
-        self.open(backend, plan, stop)
+        self.open(backend, plan, route, stop)
     }
 }
 

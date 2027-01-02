@@ -1,18 +1,21 @@
 use super::{Error, Result};
 
-pub(super) struct Pcm16 {
+pub(super) struct Pcm {
     pub samples: Vec<f32>,
     #[cfg(feature = "audio-cpp")]
     pub channels: i32,
+    #[cfg(feature = "audio-cpp")]
+    pub sample_rate: i32,
 }
 
-pub(super) fn read_pcm16(
+pub(super) fn read_pcm(
     wav: &[u8],
-    sample_rate: u32,
+    sample_rate: Option<u32>,
+    allow_float: bool,
     allowed_channels: &[u16],
     container_condition: &'static str,
     pcm_condition: &'static str,
-) -> Result<Pcm16> {
+) -> Result<Pcm> {
     if wav.get(..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
         return Err(Error::UnsupportedCondition(container_condition));
     }
@@ -41,23 +44,39 @@ pub(super) fn read_pcm16(
         .ok_or(Error::InvalidInput("WAV format"))?;
     let data = data.ok_or(Error::InvalidInput("WAV samples"))?;
     let channels = u16::from_le_bytes([format[2], format[3]]);
-    if format[..2] != [1, 0]
-        || format[4..8] != sample_rate.to_le_bytes()
-        || format[14..16] != [16, 0]
+    let rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+    let pcm16 = format[..2] == [1, 0] && format[14..16] == [16, 0];
+    let float32 = allow_float && format[..2] == [3, 0] && format[14..16] == [32, 0];
+    if !(pcm16 || float32)
+        || rate == 0
+        || rate > i32::MAX as u32
+        || sample_rate.is_some_and(|expected| expected != rate)
         || !allowed_channels.contains(&channels)
     {
         return Err(Error::UnsupportedCondition(pcm_condition));
     }
-    if data.is_empty() || !data.len().is_multiple_of(2 * usize::from(channels)) {
+    let sample_bytes = if pcm16 { 2 } else { 4 };
+    if data.is_empty()
+        || !data
+            .len()
+            .is_multiple_of(sample_bytes * usize::from(channels))
+    {
         return Err(Error::InvalidInput("incomplete WAV samples"));
     }
-    Ok(Pcm16 {
-        samples: data
-            .chunks_exact(2)
-            .map(|sample| f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0)
-            .collect(),
+    Ok(Pcm {
+        samples: if pcm16 {
+            data.chunks_exact(2)
+                .map(|sample| f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0)
+                .collect()
+        } else {
+            data.chunks_exact(4)
+                .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+                .collect()
+        },
         #[cfg(feature = "audio-cpp")]
         channels: i32::from(channels),
+        #[cfg(feature = "audio-cpp")]
+        sample_rate: rate as i32,
     })
 }
 

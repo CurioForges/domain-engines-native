@@ -11,7 +11,11 @@ use serde_json::json;
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 #[cfg(feature = "audio-cpp")]
-use atelier_native_backends::{Registry, assets::models::AudioSeparation, audio_cpp::AudioCpp};
+use atelier_native_backends::{
+    Registry,
+    assets::models::{AudioSeparation, IndexTts25},
+    audio_cpp::AudioCpp,
+};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -25,6 +29,8 @@ struct Deployment {
     htdemucs_q8_0: Option<SeparationDeployment>,
     #[cfg(feature = "audio-cpp")]
     mossformer2_ss_16k_f32: Option<SeparationDeployment>,
+    #[cfg(feature = "audio-cpp")]
+    indextts25_q8_0: Option<IndexTtsDeployment>,
 }
 
 #[derive(Deserialize)]
@@ -50,13 +56,36 @@ struct SeparationDeployment {
     gguf: PathBuf,
     libs: PathBuf,
     #[serde(default)]
-    device: SeparationDevice,
+    device: AudioDevice,
+}
+
+#[cfg(feature = "audio-cpp")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndexTtsDeployment {
+    gguf: PathBuf,
+    libs: PathBuf,
+    device: AudioDevice,
+    #[serde(default = "auto_language")]
+    language: String,
+    #[serde(default = "default_segment_tokens")]
+    segment_tokens: u32,
+}
+
+#[cfg(feature = "audio-cpp")]
+fn auto_language() -> String {
+    "auto".into()
+}
+
+#[cfg(feature = "audio-cpp")]
+fn default_segment_tokens() -> u32 {
+    120
 }
 
 #[cfg(feature = "audio-cpp")]
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SeparationDevice {
+enum AudioDevice {
     #[default]
     Cpu,
     Cuda,
@@ -145,13 +174,18 @@ impl Deployment {
             };
             let asset = create(Source::File(deployment.gguf.clone()));
             let asset = match deployment.device {
-                SeparationDevice::Cpu => asset,
-                SeparationDevice::Cuda => asset.on_gpu("CUDA"),
-                SeparationDevice::Vulkan => asset.on_gpu("Vulkan"),
+                AudioDevice::Cpu => asset,
+                AudioDevice::Cuda => asset.on_gpu("CUDA"),
+                AudioDevice::Vulkan => asset.on_gpu("Vulkan"),
             };
             if let Some(config) = asset.gpu_load_config() {
                 let model = config["model"].as_str().expect("asset model").to_owned();
-                match deployment.gpu_load_profile(config) {
+                match gpu_load_profile(
+                    &deployment.gguf,
+                    &deployment.libs,
+                    &deployment.device,
+                    config,
+                ) {
                     Ok(profile) => {
                         profiles.insert(model, profile);
                     }
@@ -162,32 +196,67 @@ impl Deployment {
             }
             catalog.register(asset)?;
         }
+        #[cfg(feature = "audio-cpp")]
+        if let Some(deployment) = self.indextts25_q8_0 {
+            let driver = match deployment.device {
+                AudioDevice::Cuda => "CUDA",
+                AudioDevice::Vulkan => "Vulkan",
+                AudioDevice::Cpu => {
+                    return Err("IndexTTS2.5 asset currently requires a GPU deployment".into());
+                }
+            };
+            let asset = IndexTts25::q8_0(
+                Source::File(deployment.gguf.clone()),
+                driver,
+                deployment.language,
+                deployment.segment_tokens,
+            )?;
+            let config = asset.gpu_load_config();
+            let model = config["model"].as_str().expect("asset model").to_owned();
+            match gpu_load_profile(
+                &deployment.gguf,
+                &deployment.libs,
+                &deployment.device,
+                config,
+            ) {
+                Ok(profile) => {
+                    profiles.insert(model, profile);
+                }
+                Err(error) => {
+                    eprintln!("Cannot identify deployment for GPU load predictions: {error}")
+                }
+            }
+            catalog.register(asset)?;
+        }
         Ok((catalog, profiles))
     }
 }
 
 #[cfg(feature = "audio-cpp")]
-impl SeparationDeployment {
-    fn gpu_load_profile(&self, config: serde_json::Value) -> std::io::Result<String> {
-        use sha2::{Digest, Sha256};
+fn gpu_load_profile(
+    gguf: &std::path::Path,
+    libs: &std::path::Path,
+    device: &AudioDevice,
+    config: serde_json::Value,
+) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
 
-        fn digest(path: &std::path::Path) -> std::io::Result<String> {
-            let mut hash = Sha256::new();
-            std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
-            Ok(format!("{:x}", hash.finalize()))
-        }
-
-        let plugin = match self.device {
-            SeparationDevice::Cuda => "ggml-cuda.dll",
-            SeparationDevice::Vulkan => "ggml-vulkan.dll",
-            SeparationDevice::Cpu => unreachable!("GPU load configuration requires a GPU"),
-        };
-        let libraries = ["audiocpp.dll", "ggml.dll", "ggml-base.dll", plugin]
-            .map(|library| digest(&self.libs.join(library)));
-        let libraries = libraries.into_iter().collect::<std::io::Result<Vec<_>>>()?;
-        let identity = json!({"config":config,"weights":digest(&self.gguf)?,"libraries":libraries});
-        Ok(format!("{:x}", Sha256::digest(identity.to_string())))
+    fn digest(path: &std::path::Path) -> std::io::Result<String> {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
     }
+
+    let plugin = match device {
+        AudioDevice::Cuda => "ggml-cuda.dll",
+        AudioDevice::Vulkan => "ggml-vulkan.dll",
+        AudioDevice::Cpu => unreachable!("GPU load configuration requires a GPU"),
+    };
+    let libraries = ["audiocpp.dll", "ggml.dll", "ggml-base.dll", plugin]
+        .map(|library| digest(&libs.join(library)));
+    let libraries = libraries.into_iter().collect::<std::io::Result<Vec<_>>>()?;
+    let identity = json!({"config":config,"weights":digest(gguf)?,"libraries":libraries});
+    Ok(format!("{:x}", Sha256::digest(identity.to_string())))
 }
 
 fn main() -> Result<(), atelier_native::Error> {
@@ -199,13 +268,14 @@ fn main() -> Result<(), atelier_native::Error> {
     let audio_libs = {
         let mut libs = None;
         for model in [
-            &deployment.htdemucs_q8_0,
-            &deployment.mossformer2_ss_16k_f32,
+            deployment.htdemucs_q8_0.as_ref().map(|m| &m.libs),
+            deployment.mossformer2_ss_16k_f32.as_ref().map(|m| &m.libs),
+            deployment.indextts25_q8_0.as_ref().map(|m| &m.libs),
         ]
         .into_iter()
         .flatten()
         {
-            let directory = model.libs.canonicalize()?;
+            let directory = model.canonicalize()?;
             if libs.as_ref().is_some_and(|existing| existing != &directory) {
                 return Err("audio.cpp models must use the same native library bundle".into());
             }
