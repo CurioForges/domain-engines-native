@@ -89,6 +89,38 @@ impl HTDemucs {
         self.gpu_driver = Some(driver);
         self
     }
+
+    pub fn gpu_load_config(&self) -> Option<Value> {
+        Some(json!({
+            "model":self.description.model,
+            "revision":self.description.revision,
+            "weight_precision":self.description.weight_precision,
+            "backend":self.backend(),
+            "driver":self.gpu_driver?,
+            "load":Self::load_options(),
+            "session":self.session_options()
+        }))
+    }
+
+    fn load_options() -> LoadOptions {
+        LoadOptions {
+            family_hint: Some(FAMILY.into()),
+            ..Default::default()
+        }
+    }
+
+    fn session_options(&self) -> SessionOptions {
+        SessionOptions {
+            task: "sep".into(),
+            mode: Mode::Offline,
+            threads: 4,
+            options: if self.gpu_driver.is_none() {
+                [("htdemucs.weight_type".into(), "f32".into())].into()
+            } else {
+                Default::default()
+            },
+        }
+    }
 }
 
 impl Adapter for HTDemucs {
@@ -133,10 +165,7 @@ impl Adapter for HTDemucs {
             Load {
                 artifact: self.source.native(),
                 devices: &[],
-                options: &LoadOptions {
-                    family_hint: Some(FAMILY.into()),
-                    ..Default::default()
-                },
+                options: &Self::load_options(),
             },
             Control::default(),
         )?;
@@ -144,16 +173,7 @@ impl Adapter for HTDemucs {
         let execution = loaded
             .prepare(Prepare {
                 devices: std::slice::from_ref(&plan.devices[0].device),
-                options: &SessionOptions {
-                    task: "sep".into(),
-                    mode: Mode::Offline,
-                    threads: 4,
-                    options: if self.gpu_driver.is_none() {
-                        [("htdemucs.weight_type".into(), "f32".into())].into()
-                    } else {
-                        Default::default()
-                    },
-                },
+                options: &self.session_options(),
             })
             .map_err(|error| {
                 if self.gpu_driver.is_some()

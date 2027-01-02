@@ -1,5 +1,6 @@
 //! The engines domain hosted by the Kernel's generated Rust C ABI binding.
 mod contract;
+mod gpu_load_storage;
 
 use atelier_native as abi;
 use atelier_native_backends::assets::{self, Error, Observation, Request, Scheduler, Services};
@@ -14,6 +15,7 @@ static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 
 struct Host {
     scheduler: Scheduler,
+    gpu_load_storage: Option<Arc<gpu_load_storage::Storage>>,
     tasks: Mutex<usize>,
     idle: Condvar,
 }
@@ -61,11 +63,19 @@ fn accepted(reply: Value) -> Result<Value, abi::Error> {
 
 /// Run a single native `engines` generation until the Kernel shuts it down.
 pub fn run(scheduler: Scheduler) -> Result<(), abi::Error> {
+    run_with_gpu_load_profile(scheduler, None)
+}
+
+pub fn run_with_gpu_load_profile(
+    scheduler: Scheduler,
+    profile: Option<String>,
+) -> Result<(), abi::Error> {
     if abi::version() >> 16 != 2 {
         return Err("Kernel client ABI major 2 is required".into());
     }
     let host = Arc::new(Host {
         scheduler,
+        gpu_load_storage: profile.map(|profile| Arc::new(gpu_load_storage::Storage(profile))),
         tasks: Mutex::new(0),
         idle: Condvar::new(),
     });
@@ -113,6 +123,20 @@ fn run_client(host: &Host) -> Result<(), abi::Error> {
 
 abi::callback!(start, |scope, _| {
     accepted(abi::events(scope, "SubscribeDomainEvents", None)?)?;
+    let host = host()?;
+    if let Some(storage) = &host.gpu_load_storage {
+        match storage.read(scope) {
+            Ok(predictions) => host.scheduler.restore_gpu_loads(predictions),
+            Err(error) => {
+                let _ = abi::log(
+                    scope,
+                    "warn",
+                    &format!("Cannot read GPU load predictions: {error}"),
+                    None,
+                );
+            }
+        }
+    }
     Ok(None)
 });
 
@@ -192,6 +216,23 @@ abi::callback!(infer, |scope, value| {
                 let reporter = reporter.clone();
                 move |event| reporter.observe(event)
             })),
+            record_gpu_load: host.gpu_load_storage.as_ref().map(|storage| {
+                let storage = storage.clone();
+                Arc::new(move |key: &assets::GpuLoadKey, bytes| {
+                    match storage.write(scope, key, bytes) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            let _ = abi::log(
+                                scope,
+                                "warn",
+                                &format!("Cannot store GPU load prediction: {error}"),
+                                None,
+                            );
+                            false
+                        }
+                    }
+                }) as Arc<assets::RecordGpuLoad>
+            }),
             stage: Some(Arc::new(move || {
                 abi::new_staging_file(scope)
                     .and_then(accepted)

@@ -62,7 +62,7 @@ enum HTDemucsDevice {
 }
 
 impl Deployment {
-    fn catalog(self) -> Result<Catalog, atelier_native::Error> {
+    fn catalog(self) -> Result<(Catalog, Option<String>), atelier_native::Error> {
         let mut catalog = Catalog::default();
         if let Some(qwen) = self.qwen {
             let bytes = 1024 * MIB;
@@ -125,14 +125,52 @@ impl Deployment {
         }
         #[cfg(feature = "audio-cpp")]
         if let Some(demucs) = self.htdemucs_q8_0 {
-            let asset = HTDemucs::q8_0(Source::File(demucs.gguf));
-            catalog.register(match demucs.device {
+            let asset = HTDemucs::q8_0(Source::File(demucs.gguf.clone()));
+            let asset = match demucs.device {
                 HTDemucsDevice::Cpu => asset,
                 HTDemucsDevice::Cuda => asset.on_gpu("CUDA"),
                 HTDemucsDevice::Vulkan => asset.on_gpu("Vulkan"),
-            })?;
+            };
+            let profile =
+                asset
+                    .gpu_load_config()
+                    .and_then(|config| match demucs.gpu_load_profile(config) {
+                        Ok(profile) => Some(profile),
+                        Err(error) => {
+                            eprintln!(
+                                "Cannot identify deployment for GPU load predictions: {error}"
+                            );
+                            None
+                        }
+                    });
+            catalog.register(asset)?;
+            return Ok((catalog, profile));
         }
-        Ok(catalog)
+        Ok((catalog, None))
+    }
+}
+
+#[cfg(feature = "audio-cpp")]
+impl HTDemucsDeployment {
+    fn gpu_load_profile(&self, config: serde_json::Value) -> std::io::Result<String> {
+        use sha2::{Digest, Sha256};
+
+        fn digest(path: &std::path::Path) -> std::io::Result<String> {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+            Ok(format!("{:x}", hash.finalize()))
+        }
+
+        let plugin = match self.device {
+            HTDemucsDevice::Cuda => "ggml-cuda.dll",
+            HTDemucsDevice::Vulkan => "ggml-vulkan.dll",
+            HTDemucsDevice::Cpu => unreachable!("GPU load configuration requires a GPU"),
+        };
+        let libraries = ["audiocpp.dll", "ggml.dll", "ggml-base.dll", plugin]
+            .map(|library| digest(&self.libs.join(library)));
+        let libraries = libraries.into_iter().collect::<std::io::Result<Vec<_>>>()?;
+        let identity = json!({"config":config,"weights":digest(&self.gguf)?,"libraries":libraries});
+        Ok(format!("{:x}", Sha256::digest(identity.to_string())))
     }
 }
 
@@ -146,7 +184,7 @@ fn main() -> Result<(), atelier_native::Error> {
         .htdemucs_q8_0
         .as_ref()
         .map(|demucs| demucs.libs.clone());
-    let catalog = deployment.catalog()?;
+    let (catalog, profile) = deployment.catalog()?;
     #[cfg(feature = "audio-cpp")]
     if let Some(libs) = audio_libs {
         let scheduler = Scheduler::start(catalog, move |backend| unsafe {
@@ -161,9 +199,9 @@ fn main() -> Result<(), atelier_native::Error> {
             }
             Ok(registry)
         })?;
-        return atelier_engines_domain::run(scheduler);
+        return atelier_engines_domain::run_with_gpu_load_profile(scheduler, profile);
     }
     // The build embeds the path to the trusted, pinned native libraries.
     let scheduler = unsafe { Scheduler::with_builtins(catalog)? };
-    atelier_engines_domain::run(scheduler)
+    atelier_engines_domain::run_with_gpu_load_profile(scheduler, profile)
 }

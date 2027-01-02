@@ -11,3 +11,4 @@ atelier-native = { path = "../target/kernel-v0.1.1/bindings/rust" }
 atelier-native-backends = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"

@@ -79,7 +79,7 @@ struct State {
     standard_gpus: BTreeSet<String>,
     /// Deferred commitments by physical GPU, separate from live device usage.
     gpu_commitments: BTreeMap<String, u64>,
-    /// Successful load observations scoped to this immutable catalog and registry configuration.
+    /// In-memory index of successful observations for the current asset configuration.
     gpu_loads: BTreeMap<GpuLoadKey, u64>,
     allocating: bool,
     workers: usize,
@@ -198,6 +198,16 @@ impl Scheduler {
 
     pub fn catalog(&self) -> &Catalog {
         &self.core.catalog
+    }
+
+    /// Supply previously recorded predictions for this catalog and loading configuration.
+    pub fn restore_gpu_loads(&self, predictions: impl IntoIterator<Item = (GpuLoadKey, u64)>) {
+        self.core
+            .state
+            .lock()
+            .unwrap()
+            .gpu_loads
+            .extend(predictions);
     }
 
     pub fn ordinary(&self, route: Route, model: &str, request: Request) -> Result<Job> {
@@ -618,7 +628,13 @@ impl Core {
         }
         check_stop(stop)?;
         for (trial, total, free, committed, observed) in checks {
-            if admitted && let Some(bytes) = observed {
+            if admitted
+                && let Some(bytes) = observed.filter(|bytes| Some(*bytes) != trial.predicted)
+                && services
+                    .record_gpu_load
+                    .as_ref()
+                    .is_none_or(|record| record(&trial.key, bytes))
+            {
                 self.state
                     .lock()
                     .unwrap()
@@ -759,10 +775,11 @@ struct Choice {
     trials: Vec<GpuTrial>,
 }
 
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
-struct GpuLoadKey {
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GpuLoadKey {
     model: String,
     physical_id: String,
+    device_name: String,
     driver: String,
     total_bytes: u64,
 }
@@ -865,6 +882,7 @@ fn choose(
                     let key = GpuLoadKey {
                         model: model.into(),
                         physical_id: id.clone(),
+                        device_name: device.name.clone(),
                         driver: device.driver.clone(),
                         total_bytes: total,
                     };

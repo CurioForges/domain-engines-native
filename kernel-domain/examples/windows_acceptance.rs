@@ -594,7 +594,7 @@ fn main() -> Result<(), abi::Error> {
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel","gpu_load_observation","gpu_load_records"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);

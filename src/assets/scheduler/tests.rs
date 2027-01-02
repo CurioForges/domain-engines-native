@@ -74,6 +74,24 @@ fn unknown_load_uses_cache_and_retries_only_after_room_improves() {
     let next = attempt(&state, &device, &empty).unwrap();
     assert_eq!(next.trials[0].predicted, Some(520));
 
+    let other_model = super::choose(
+        vec![plan()],
+        std::slice::from_ref(&device),
+        false,
+        &state,
+        "other model",
+        &empty,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(other_model.trials[0].predicted, None);
+    device.physical_id = Some(SECOND.into());
+    assert_eq!(
+        attempt(&state, &device, &empty).unwrap().trials[0].predicted,
+        None
+    );
+    device.physical_id = Some(FIRST.into());
+
     device.driver = "Vulkan".into();
     assert_eq!(
         attempt(&state, &device, &empty).unwrap().trials[0].predicted,

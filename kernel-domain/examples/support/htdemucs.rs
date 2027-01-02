@@ -12,6 +12,14 @@ abi::callback!(separated, |_, reply| {
 });
 
 pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str, mode: Option<&str>) -> Value {
+    if mode == Some("gpu_load_records") {
+        return ok(abi::storage(
+            scope,
+            "StorageQuery",
+            Some(&json!({"params":{"domain":"engines","category":"gpu-initial-load-v1"}})),
+        )
+        .unwrap());
+    }
     let directory = ok(abi::registry(
         scope,
         "QueryHandlers",
@@ -50,6 +58,22 @@ pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str, mode: Optio
     let stereo = json!({"capability":CAPABILITY,"input":{"audio":stereo_file}});
     let mono = json!({"capability":CAPABILITY,"input":{"audio":mono_file}});
     match mode {
+        Some("gpu_load_observation") => {
+            let result = ok(abi::request(
+                scope,
+                SINGLE,
+                "Infer",
+                Some(&json!({
+                    "params":{"model":MODEL},"data":stereo,"timeout_ms":60000
+                })),
+                None,
+            )
+            .unwrap());
+            return json!({
+                "stems":inspect_outputs(&result["data"], 2),
+                "checks":resource_logs(scope, result["message_id"].as_str().unwrap()),
+            });
+        }
         Some("pressure") => return rejected_load(scope, mono),
         Some("parallel") => return parallel(scope, stereo, mono),
         Some("non_resource_error") => {

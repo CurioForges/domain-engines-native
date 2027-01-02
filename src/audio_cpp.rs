@@ -216,7 +216,7 @@ impl Drop for AudioCpp {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub struct LoadOptions {
     pub family_hint: Option<String>,
     pub config_id: Option<String>,
@@ -383,12 +383,13 @@ impl Model {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub enum Mode {
     Offline,
     Streaming,
 }
 
+#[derive(serde::Serialize)]
 pub struct SessionOptions {
     pub task: String,
     pub mode: Mode,
