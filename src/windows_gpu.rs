@@ -21,7 +21,6 @@ use windows::{
     },
     core::PCWSTR,
 };
-#[cfg(feature = "audio-cpp")]
 use windows::{
     Win32::Graphics::Dxgi::{
         DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
@@ -33,6 +32,19 @@ use windows::{
 pub(crate) struct PciAddress(u8, u8, u8);
 
 impl PciAddress {
+    /// Vulkan's Windows deviceLUID is the native eight-byte LUID, not a
+    /// Vulkan enumeration index or an adapter name.
+    pub(crate) fn from_luid(bytes: [u8; 8]) -> Option<Self> {
+        address(LUID {
+            LowPart: u32::from_le_bytes(bytes[..4].try_into().ok()?),
+            HighPart: i32::from_le_bytes(bytes[4..].try_into().ok()?),
+        })
+    }
+
+    pub(crate) fn physical_id(self) -> String {
+        format!("0000:{:02x}:{:02x}.{:x}", self.0, self.1, self.2)
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
         let (segment, rest) = value.split_once(':')?;
         // WDDM's adapter address has no PCI segment field. Do not guess a
@@ -226,7 +238,6 @@ impl Query {
 pub(crate) struct Facts(RefCell<Option<Query>>);
 
 impl Facts {
-    #[cfg(feature = "audio-cpp")]
     pub(crate) fn process_bytes(&self, physical_id: &str) -> Option<u64> {
         let pci = PciAddress::parse(physical_id)?;
         let mut query = self.0.borrow_mut();
