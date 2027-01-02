@@ -478,7 +478,7 @@ impl Core {
         };
         let stop = StopToken::either(Some(&pending.call.stop), invalidation.as_ref())
             .expect("message stop");
-        let mut context = match self.prepare(&mut pending, &choice, &stop, isolated) {
+        let mut context = match self.prepare(&mut pending, &choice, &stop, isolated, &mut lease) {
             Ok(Some(context)) => context,
             Ok(None) => {
                 lease.requeue(pending, &stop);
@@ -540,6 +540,7 @@ impl Core {
         choice: &Choice,
         stop: &StopToken,
         isolated: bool,
+        lease: &mut Lease<'_>,
     ) -> Result<Option<Box<dyn Context>>> {
         check_stop(stop)?;
         let adapter = pending.asset.as_ref();
@@ -594,7 +595,7 @@ impl Core {
             .iter()
             .zip(&local_growth)
             .zip(&memory)
-            .any(|((trial, &growth), &(_, free))| trial.unconfirmed(growth, free))
+            .any(|((trial, &growth), &(_, free))| trial.unreflected(growth, free) != 0)
         {
             // A completed native load can precede the dedicated usage update in PDH.
             thread::sleep(RESOURCE_REFRESH);
@@ -614,17 +615,24 @@ impl Core {
                 .copied()
                 .unwrap_or(0);
             let occupied = total.saturating_sub(free);
-            if occupied
-                .saturating_add(committed)
+            // Vulkan can allocate local memory before those bytes become resident
+            // in the whole-card WDDM counter. Cover the measured outstanding
+            // difference with the existing lease commitment, including across the
+            // next serialized allocation. WDDM remains the usage authority.
+            let outstanding = trial.unreflected(growth, free);
+            let effective_commitment = committed
                 .saturating_add(trial.deferred)
+                .saturating_add(outstanding);
+            if occupied.saturating_add(effective_commitment)
                 > gpu_limit(total, pending.route.business != Business::Inference)
-                || trial.unconfirmed(growth, free)
             {
                 pending.rejected_gpu_room.insert(id.clone(), trial.room);
                 admitted = false;
+            } else if outstanding != 0 {
+                lease.commitments.push((id.clone(), outstanding));
             }
             let observed = growth.filter(|_| isolated);
-            checks.push((trial, total, free, committed, observed));
+            checks.push((trial, total, free, effective_commitment, observed));
         }
         check_stop(stop)?;
         for (trial, total, free, committed, observed) in checks {
@@ -805,11 +813,10 @@ impl GpuTrial {
             .ok_or(Error::Unsupported("GPU memory facts after native load"))
     }
 
-    fn unconfirmed(&self, growth: Option<u64>, free: u64) -> bool {
-        growth.is_some_and(|bytes| {
-            bytes > self.room.saturating_sub(self.deferred)
-                && bytes > self.free_before.saturating_sub(free)
-        })
+    fn unreflected(&self, growth: Option<u64>, free: u64) -> u64 {
+        growth
+            .unwrap_or(0)
+            .saturating_sub(self.free_before.saturating_sub(free))
     }
 }
 

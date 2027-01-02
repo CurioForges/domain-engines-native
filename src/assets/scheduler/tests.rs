@@ -60,9 +60,9 @@ fn unknown_load_uses_cache_and_retries_only_after_room_improves() {
     let empty = BTreeMap::new();
     let first = attempt(&state, &device, &empty).unwrap();
     assert_eq!(first.trials[0].predicted, None);
-    assert!(first.trials[0].unconfirmed(Some(600), 650));
-    assert!(!first.trials[0].unconfirmed(Some(600), 100));
-    assert!(!first.trials[0].unconfirmed(Some(400), 650));
+    assert_eq!(first.trials[0].unreflected(Some(600), 650), 550);
+    assert_eq!(first.trials[0].unreflected(Some(600), 100), 0);
+    assert_eq!(first.trials[0].unreflected(Some(400), 650), 350);
     let rejected = [(FIRST.into(), first.trials[0].room)].into();
     assert!(attempt(&state, &device, &rejected).is_none());
     device.available_bytes = Some(701);
@@ -212,4 +212,81 @@ fn commitments_follow_allocation_and_lease_release() {
     drop(second);
     assert_eq!(balance(), None);
     assert_eq!(owner.state.lock().unwrap().workers, 0);
+}
+
+#[test]
+fn serial_admission_reserves_unreflected_native_load() {
+    let owner = Core {
+        state: Mutex::new(State {
+            workers: 1,
+            allocating: true,
+            ..State::default()
+        }),
+        notify: Condvar::new(),
+        catalog: Catalog::default(),
+        registry: Arc::new(|_| unreachable!()),
+    };
+    let demand = || Plan {
+        devices: vec![DeviceDemand::confirm_gpu(DeviceId("CUDA0".into()))],
+        split: None,
+    };
+    let empty = BTreeMap::new();
+    let first = super::choose(
+        vec![demand()],
+        &[gpu("CUDA0", "CUDA", FIRST, 700)],
+        false,
+        &owner.state.lock().unwrap(),
+        "fixture",
+        &empty,
+    )
+    .unwrap()
+    .unwrap();
+    // Before: 300 occupied. Native load grows 300; only 50 visible.
+    let outstanding = first.trials[0].unreflected(Some(300), 650);
+    assert_eq!(outstanding, 250);
+    assert!(1000 - 650 + outstanding <= gpu_limit(1000, false));
+    assert_eq!(first.trials[0].unreflected(Some(300), 400), 0);
+    let mut lease = Lease {
+        owner: &owner,
+        allocated: false,
+        slots: first.slots,
+        commitments: vec![(FIRST.into(), outstanding)],
+        session: None,
+        active: None,
+    };
+    lease.allocation_finished();
+    let state = owner.state.lock().unwrap();
+    assert_eq!(state.gpu_commitments[FIRST], 250);
+    assert!(!state.allocating);
+    // Next WDDM sample still free=650; known 250 is too large (room=200).
+    assert!(
+        super::choose(
+            vec![plan(&gpu("CUDA0", "CUDA", FIRST, 650), 250, 0)],
+            &[gpu("CUDA0", "CUDA", FIRST, 650)],
+            false,
+            &state,
+            "known",
+            &empty
+        )
+        .unwrap()
+        .is_none()
+    );
+    let second = super::choose(
+        vec![demand()],
+        &[gpu("CUDA0", "CUDA", FIRST, 650)],
+        false,
+        &state,
+        "other",
+        &empty,
+    )
+    .unwrap()
+    .unwrap();
+    let second_outstanding = second.trials[0].unreflected(Some(250), 600);
+    assert_eq!(second_outstanding, 200);
+    assert!(
+        1000 - 600 + state.gpu_commitments[FIRST] + second_outstanding > gpu_limit(1000, false)
+    );
+    drop(state);
+    drop(lease);
+    assert!(owner.state.lock().unwrap().gpu_commitments.is_empty());
 }
