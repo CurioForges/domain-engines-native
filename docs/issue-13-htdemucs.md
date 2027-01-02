@@ -368,3 +368,66 @@ cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --releas
 | `target/issue-13-m3-checks.log` | `13cfdc8acf556ee840052743aae541a137baa645cea776dcc3b6f03c532e7949` |
 
 本轮复验域进程重启，未重启 Kernel 宿主。CPU、同卡并发、显存压力和排队取消沿用上一轮的实际验收证据。跨模型 ID 的键隔离由调度单元测试覆盖，真实模型调用使用本工单的 HTDemucs。公开入口、生产配置及发版流程均未变更。
+
+## Dot 独立复审整改：原生加载后尚未反映到 WDDM 的显存
+
+实现提交 `7df5f070cc54fb13cb37884e133e4b6f37401a37`，基线 `fe1a3a54a444ef85fbfee26dfb2968d0a0762a38`。对应 [#13 复审记录](https://github.com/CurioForges/domain-engines-native/issues/13#issuecomment-8303607638)。
+
+原本只有单笔测得增长超过 Room 才检查 WDDM 计数滞后，本域两次串行准入仍可在陈旧样本下超出通用新增准入线。复审夹具模拟 1000 容量、原占 300、两笔实际增长 300/250，而全卡计数滞后为 350/400：原始实现第二笔放行，模拟实际 850 超出 800，测试执行失败（exit 101），不是实际物理 GPU 超配。原始失败夹具和日志保存在 `G:/Development/Engine13-Review-fe1a3a5`。初次尝试仅严格等待计数完整反映，CUDA 通过但 Vulkan 在刷新后仍只显示 88,756,224 B 全卡占用，原生进程观察却增长 451,784,704 B，正常任务被拒绝；该中间候选没有提交（`Engine13-Confirm-vulkan-parallel-adf2aad1`）。
+
+最终仅在已有串行准入阶段，把本次原生加载量中尚未被全卡使用量差额覆盖的正差纳入现有 GPU lease 承诺，先完成原有一次资源刷新，再使用实际全卡占用 + 既有承诺 + 此次未反映差额判断是否放行。允许后才将该承诺登记到原 lease，释放上下文时随原承诺删除；被拒绝仍按原队列、取消和资源改善条件推进。WDDM 依旧是实际使用量权威；未反映部分不是另一份使用量，也不是运行时硬上限。由于全卡计数无法可靠归因到具体 lease，沿用既有保守约定，在上下文生命周期保留该差额，后来实际驻留可能造成暂时的保守重复预留；不将其解释为实际使用量，也不覆盖缓存初始模型需求或限制已运行任务增长。日志 committed_bytes 显示本次准入使用的现有与新增承诺合计。没有增加处理器、外部契约、后台任务、独立状态或持久化机制。仅证明可测本域增长的滞后边界，不声称任意外部进程并发变化、驱动统计失效、运行时增长均有硬上限。
+
+### 本地验收（2027-01-02）
+
+Windows x64 HUR，两张 RTX 2000 Ada，独立 Kernel v0.1.1、原钉定 audio.cpp CUDA/Vulkan 及 HTDemucs GGUF；未切换生产。
+
+| 场景 | 实际证据 |
+| --- | --- |
+| 两笔串行滞后样本 | `serial_admission_reserves_unreflected_native_load` 通过；先登记未反映 250，再拒绝不符合剩余 200 的已知需求，未知需求第二次确认 850>800，不放行；lease 释放后承诺为空。 |
+| CUDA 真四轨（e4aef7e2） | 单/双声道各四个正式 C4 对象，29 路由，首次及第二次观察 545,259,520 B，第二次预测命中，取消通过。 |
+| Vulkan 真同卡并发（92baee39） | 两次均准入，首次观察 451,784,704 B，未反映承诺 376,156,160 B；第二笔同卡预测命中且保留该承诺，两次 C4 四轨完成。 |
+| Vulkan 临界拒绝（e3da8c51） | 实际全卡空余 3,491,209,216 B，增加未反映承诺 376,156,160 B 后超过新增准入线，拒绝加载、返回队列且取消成功。 |
+| CUDA 临界拒绝（9a8ae7c1） | 实际空余 2,941,083,648 B，已超 80% 新增准入线，拒绝加载、返回队列且取消成功。 |
+| M3 复验（236636ed） | `M3_VERIFIED`，四个独立正式记录；同配置域重启预测 545,259,520 B，变更制品/卡/后端均隔离，原生失败前后四条记录逐字段相等。 |
+| 资源释放 | 四个隔离实例卸载结果均为空域列表，测试退出双 GPU 回到 9 MiB/0%（nvidia-smi 显示值）。 |
+| 既有资产调度回归 | `windows_asset_contract` 1/1 passed（6.89s），双卡、队列优先级、会话和 Qwen 原生接续。 |
+| 构建/静态检查 | Rust fmt、默认实际资产 release 构建、audio-cpp 库及 Kernel 域 Clippy -D warnings、audio-cpp 普通测试 5 passed 0 failed 5 ignored（独立原生专项上表已执行）、Kernel 域 release --all-targets 成功。 |
+
+实际命令（在原工作区，沿用报告前述本地 pinned fixtures 和环境变量）：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo test --locked --offline --features audio-cpp
+cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --release --features audio-cpp --all-targets
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe normal
+./target/issue-13-run-confirmation.ps1 -Device vulkan -Probe parallel
+./target/issue-13-run-confirmation.ps1 -Device vulkan -Probe pressure
+./target/issue-13-run-confirmation.ps1 -Device cuda -Probe pressure
+./target/issue-13-run-m3.ps1
+$env:ATELIER_TEST_GPU='1'
+$env:ATELIER_TEST_QWEN='1'
+cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
+```
+
+本轮未重复运行独立底层依赖算法验收、Kernel 宿主重启、其它模型资产、多平台适配；既有验收与边界保持。仓库没有 GitHub Actions 工作流（0 个），本轮不声称 CI 已运行。
+
+| 原始证据路径 | SHA-256 |
+| --- | --- |
+| `G:/Atelier/domain-engines-native-rust/target/issue-13-dot-lag-checks.log` | `321258a0630d84d8b7827287bf0b95e55f046120e32d91df441c8e342bf512df` |
+| `G:/Atelier/domain-engines-native-rust/target/issue-13-dot-lag-native-v2.log` | `a90cf1451fad74765766c115973cea230ae5330d25b6733ce9557926572c3379` |
+| `G:/Atelier/domain-engines-native-rust/target/issue-13-dot-lag-assets.log` | `feb80fb63a7c9bda864378b7422bbcfc87c19c5f1c716a8dbc3243eedea48d65` |
+| `G:/Development/Engine13-Confirm-cuda-normal-e4aef7e2/probe.log` | `6e36d4748c9655a0b7a8b87b6cf73650535094884da77f9263f06c4624c2e9b9` |
+| `G:/Development/Engine13-Confirm-vulkan-parallel-92baee39/probe.log` | `1058ac9caba9e39f04efa8e8e18d143c3e113662a1bd4461307927d47c2da3f0` |
+| `G:/Development/Engine13-Confirm-vulkan-pressure-e3da8c51/probe.log` | `575f33804571011912557ac0211768e15822b8f8a68afac861af6a0604383052` |
+| `G:/Development/Engine13-Confirm-cuda-pressure-9a8ae7c1/probe.log` | `e4bec9c46c3667e3e27be75882ff78a804e9fcbb41db55a2dff56d0903d7ce48` |
+| `G:/Development/Engine13-M3-236636ed/first-records.json` | `f40585a08e36084ae9e69ca2ae831046f34c866ba428161cae812fd8319a609a` |
+| `G:/Development/Engine13-M3-236636ed/same-config.json` | `b84d80777984ca4fea78a80d4318637ec80a2db42667f6ebedc271608e525be2` |
+| `G:/Development/Engine13-M3-236636ed/other-artifact-records.json` | `924c265352213bfbb7785dba8333cd83498267e356ce369ef55e15d2af27d02e` |
+| `G:/Development/Engine13-M3-236636ed/other-card-records.json` | `e43be855c829128b1f150066ccae728726f226a612f09905b17c80807c58cd29` |
+| `G:/Development/Engine13-M3-236636ed/vulkan-records.json` | `4ce475c8b53cdb30a4ab7f4aeac970c81c453348d20b4dac3c4aac4f8c8b8cd9` |
+| `G:/Development/Engine13-M3-236636ed/native-failure.json` | `672a8ad6ea08badd3c110ee4af49279f023816598c9e4534f7a569355f110258` |
+| `G:/Development/Engine13-M3-236636ed/before-failure.json` | `024bbe24d4d6757489fe2e7f660dcec6e5947a911f72c531e8695fdb9fc6b146` |
+| `G:/Development/Engine13-M3-236636ed/after-failure.json` | `d3612551f584717a7820b2f4bee176da424af54b224b13db452b9aac275cfa04` |
+| `G:/Development/Engine13-M3-236636ed/wddm.csv` | `1eb4e450650b4418d25f983e21abc7870dd604fba61896ec491c92325f63bc9d` |
