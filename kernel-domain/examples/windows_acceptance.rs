@@ -10,6 +10,8 @@ mod indextts;
 #[cfg(feature = "audio-cpp")]
 #[path = "support/mossformer.rs"]
 mod mossformer;
+#[path = "support/overlap.rs"]
+mod overlap;
 #[path = "support/whisper_large_v3.rs"]
 mod whisper_large_v3;
 
@@ -645,6 +647,9 @@ fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
 }
 
 abi::callback!(exercise, |scope, value: Value| {
+    if value["data"]["overlap_manifest"].is_string() {
+        return Ok(Some(abi::ok(&overlap::verify(scope, &value["data"]))?));
+    }
     if value["data"]["beats_manifest"].is_string() {
         return Ok(Some(abi::ok(&beats::verify(scope, &value["data"]))?));
     }

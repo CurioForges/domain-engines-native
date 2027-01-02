@@ -1,0 +1,5 @@
+input 4d089aad91a694587f73bf489dd26a0e2280bb18590577e26d5d9ed4ac7d1b60
+cpu 23 unique output hashes 1
+vulkan 23 unique output hashes 1
+max cpu-vulkan log-score delta 9.632110595703125e-05
+gpu0 samples 107 util median 9 SM clocks {'960 MHz': 1, '210 MHz': 71, '255 MHz': 1, '375 MHz': 2, '2130 MHz': 12, '495 MHz': 1, '570 MHz': 2, '345 MHz': 2, '450 MHz': 2, '225 MHz': 2, '270 MHz': 2, '660 MHz': 1, '330 MHz': 2, '465 MHz': 1, '645 MHz': 1, '585 MHz': 1, '285 MHz': 1, '315 MHz': 1, '390 MHz': 1} memory clocks {'810 MHz': 10, '405 MHz': 85, '6801 MHz': 12}

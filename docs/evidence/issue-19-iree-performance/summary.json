@@ -1,0 +1,102 @@
+{
+  "cpu": {
+    "stages_ms": {
+      "instance_init": 0.0521,
+      "device_create": 0.0566,
+      "archive_read": 3.9726,
+      "bytecode_module": 0.1037,
+      "session_create": 0.0432,
+      "module_append": 0.1863,
+      "unload": 0.3615
+    },
+    "formal": {
+      "upload_ms": {
+        "min": 0.1099,
+        "median": 0.15465,
+        "mean": 0.168075,
+        "p95_nearest_rank": 0.2419,
+        "max": 0.2471
+      },
+      "invoke_completed_ms": {
+        "min": 740.3969,
+        "median": 784.03975,
+        "mean": 795.273255,
+        "p95_nearest_rank": 852.3736,
+        "max": 1048.7156
+      },
+      "read_ms": {
+        "min": 0.0101,
+        "median": 0.01625,
+        "mean": 0.01724,
+        "p95_nearest_rank": 0.0286,
+        "max": 0.0341
+      },
+      "release_ms": {
+        "min": 0.0031,
+        "median": 0.004699999999999999,
+        "mean": 0.005665,
+        "p95_nearest_rank": 0.0118,
+        "max": 0.0126
+      },
+      "total_ms": {
+        "min": 740.6233,
+        "median": 784.2158,
+        "mean": 795.46456,
+        "p95_nearest_rank": 852.5068,
+        "max": 1048.8816
+      }
+    },
+    "max_abs_score_diff": 0.00010681152,
+    "argmax_mismatch": 0
+  },
+  "vulkan": {
+    "stages_ms": {
+      "instance_init": 0.022699999999999998,
+      "device_create": 531.9106,
+      "archive_read": 5.147900000000001,
+      "bytecode_module": 0.1219,
+      "session_create": 0.0392,
+      "module_append": 874.0608,
+      "unload": 157.8565
+    },
+    "formal": {
+      "upload_ms": {
+        "min": 1.7543,
+        "median": 3.2640000000000002,
+        "mean": 4.7177549999999995,
+        "p95_nearest_rank": 5.37,
+        "max": 32.8032
+      },
+      "invoke_completed_ms": {
+        "min": 4323.8412,
+        "median": 11086.9585,
+        "mean": 12535.060945,
+        "p95_nearest_rank": 20344.7478,
+        "max": 26714.583
+      },
+      "read_ms": {
+        "min": 0.4875,
+        "median": 0.88645,
+        "mean": 2.596335,
+        "p95_nearest_rank": 3.594,
+        "max": 29.9097
+      },
+      "release_ms": {
+        "min": 0.3249,
+        "median": 0.55955,
+        "mean": 2.990965,
+        "p95_nearest_rank": 3.4055,
+        "max": 46.2335
+      },
+      "total_ms": {
+        "min": 4326.4459,
+        "median": 11131.2352,
+        "mean": 12545.367245,
+        "p95_nearest_rank": 20349.4975,
+        "max": 26749.1573
+      }
+    },
+    "max_abs_score_diff": 4.8160553e-05,
+    "argmax_mismatch": 0
+  }
+}
