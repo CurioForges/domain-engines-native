@@ -15,6 +15,9 @@ mod mossformer;
 mod nemotron;
 #[path = "support/overlap.rs"]
 mod overlap;
+#[cfg(feature = "audio-cpp")]
+#[path = "support/wespeaker.rs"]
+mod wespeaker;
 #[path = "support/whisper_large_v3.rs"]
 mod whisper_large_v3;
 
@@ -650,6 +653,10 @@ fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
 }
 
 abi::callback!(exercise, |scope, value: Value| {
+    #[cfg(feature = "audio-cpp")]
+    if value["data"]["wespeaker_manifest"].is_string() {
+        return Ok(Some(abi::ok(&wespeaker::verify(scope, &value["data"]))?));
+    }
     #[cfg(feature = "audio-cpp")]
     if value["data"]["nemotron_manifest"].is_string() {
         return Ok(Some(abi::ok(&nemotron::verify(scope, &value["data"]))?));

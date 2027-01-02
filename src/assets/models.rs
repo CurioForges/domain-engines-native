@@ -8,6 +8,10 @@ mod index_tts25;
 #[cfg(feature = "audio-cpp")]
 mod nemotron_diarization;
 #[cfg(feature = "audio-cpp")]
+mod wespeaker;
+#[cfg(feature = "audio-cpp")]
+pub use wespeaker::WeSpeaker;
+#[cfg(feature = "audio-cpp")]
 mod separation;
 #[cfg(feature = "audio-cpp")]
 pub use nemotron_diarization::NemotronDiarization;
