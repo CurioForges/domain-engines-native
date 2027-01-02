@@ -94,10 +94,12 @@ impl Adapter for WeSpeaker {
             Control::default(),
         )?;
         check_stop(stop)?;
-        let execution = loaded.prepare(Prepare {
-            devices: std::slice::from_ref(&plan.devices[0].device),
-            options: &Self::session_options(),
-        })?;
+        let execution = loaded
+            .prepare(Prepare {
+                devices: std::slice::from_ref(&plan.devices[0].device),
+                options: &Self::session_options(),
+            })
+            .map_err(load_error)?;
         Ok(Box::new(Embedding { execution }))
     }
 }
@@ -187,5 +189,40 @@ impl Embedding {
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
         Ok(vector)
+    }
+}
+
+// The patched native session initializes its GPU weights during creation.
+// Only the specific backend allocation failure is a resource wait condition;
+// other native errors retain their original cause.
+fn load_error(error: crate::Error) -> Error {
+    if audio_cpp::session_runtime_detail(&error)
+        == Some("failed to allocate wespeaker backend weight buffer")
+    {
+        Error::ResourceUnavailable
+    } else {
+        error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_native_weight_allocation_failure_waits_for_resource() {
+        let detail = "failed to allocate wespeaker backend weight buffer";
+        // The pinned C ABI defines AUDIOCPP_ERR_RUNTIME = 4.
+        assert!(matches!(
+            load_error(crate::Error::native("audiocpp_session_create", 4, detail)),
+            Error::ResourceUnavailable
+        ));
+        for error in [
+            crate::Error::native("audiocpp_session_create", 4, "invalid encoder weight"),
+            crate::Error::native("audiocpp_model_load", 4, detail),
+            crate::Error::native("audiocpp_session_create", 3, detail),
+        ] {
+            assert!(matches!(load_error(error), Error::Native(_)));
+        }
     }
 }
