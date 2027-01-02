@@ -2,7 +2,7 @@
 
 实现及验收探针提交 `919f0f63dd419c09ca029b2f9e7197d0fe35ee85`，主干基线 `e4f0794eddbf5c19f326b102ce6e67c3e9bc0f11`，交付分支 `feat/issue-13-htdemucs`。 [工单 #13](https://github.com/CurioForges/domain-engines-native/issues/13) · [草稿 PR #29](https://github.com/CurioForges/domain-engines-native/pull/29)
 
-最新 GPU 接入和 Windows 复验见文末的 [实际加载确认与缓存](#1317-与-1318-实际加载确认与缓存)。历史 CPU 验收、GPU 原生探针和显存承诺的记录保留在各轮记录中。
+最新补充见 [Kernel M3 显存预测](#kernel-m3-显存预测)。[实际加载确认与缓存](#1317-与-1318-实际加载确认与缓存) 保留此前的 CUDA 和 Vulkan 准入验收，包括四轨、同卡并发、压力下重新排队和取消。历史 CPU 验收、GPU 原生探针和显存承诺见各轮记录。
 
 ## 权重与许可证
 
@@ -312,3 +312,59 @@ cargo test --release --locked --offline --test windows_assets -- --ignored --noc
 | `target/issue-13-confirm-final-assets.log` | `8c7104e71ddc21f082ed258f374086a0c2ad4a5c0d96163bca14ddc75f790d4f` |
 
 本轮没有让物理显存耗尽，未验证驱动真正 OOM 时的全部错误种类。未执行 HTDemucs 多卡分片、长音频资源峰值、原生执行中中断或流式交付。没有改变公开处理器、自定义分配器、权重驻留策略或生产配置。
+
+## Kernel M3 显存预测
+
+本轮实现与验收探针为 `528910a65e73228774554cd3ad39274df429e5a1`，接续 `99ded4856b28493e5c5419048bd41b92a5772f79` 的 Windows 验收。 [#13 业主补充定案](https://github.com/CurioForges/domain-engines-native/issues/13#issuecomment-8302842683) · [Kernel v0.1.1 M3](https://github.com/CurioForges/Kernel/blob/e9847f068da75fed5a5fe009d73202c75ea8a3ad/docs/current/architecture/CONSTITUTION.md)
+
+- 域启动时通过官方生成 Rust C ABI 分页调用 `StorageQuery`，从本域读取 `gpu-initial-load-v1` 中匹配当前部署的记录，恢复调度器的内存预测索引。记录使用 `StorageInsert` 的 `permanent: true` 和 `upsert: true`，归 `engines` 域所有。 [M3 桥接实现](../kernel-domain/src/gpu_load_storage.rs)
+- 记录键按模型 ID、上游权重修订、量化、实际 GGUF 内容、实际音频后端和 ggml 核心/加速库、原生 load/session 配置，以及 WDDM 对应的物理 PCI、设备名称、后端驱动类型和专用显存容量区分。文件 SHA-256 在配置代际启动时计算一次，加载选项和指纹共用同一资产配置。记录仅保存需求观测及其键。
+- 原生成功加载、WDDM 放行且差值可归因于该上下文时，新增或变化的数值才写入 M3。相同结果复用已读或已提交的记录。存储故障记录诊断并降级为实际加载确认。后续准入仍调取实时 WDDM，按原队列、标准槽、通用 80% 新增准入线和有效承诺处理，在运行任务自然增长时继续依据活跃设备事实调度。
+
+### Windows 独立 Kernel 验收
+
+Windows 11 26H2 x64 `26300.10251`、Core i5-13600K、双 RTX 2000 Ada、驱动 `621.47`、Rust `1.97.1`、WinFsp `2.2.26323`，官方 Kernel v0.1.1 及其生成绑定。使用固定 audio.cpp v0.9.9 CUDA 与 Vulkan 包、HTDemucs `955717e8` Q8_0、独立 `G:\Development` 工作区和正式双声道 C4 音频。主验收实例 `G:\Development\Engine13-M3-51db9d3b` 的验收进程通过公开 C ABI 跨域只读查询 `engines`，调度器通过本域作用域读写。每次成功调用均重新打开并核对四个正式 C4 轨道。
+
+| 用例 | 实际结果 |
+| --- | --- |
+| 初次加载 | 公开接口读到零条记录。CUDA 在 PCI `0000:01:00.0` 交付四轨，预测为空，观测 `545,259,520` 字节。随后读到一条 `StorageInsert` 成功提交的正式记录，字节数与原生观测相同。 |
+| 同配置重启 | 同一 Kernel 与数据库中，`control update engines --spec` 将域 PID 从 `281420` 更新为 `19948`。新进程第一条四轨调用从 M3 读回 `545,259,520` 字节，重新实际加载并通过 WDDM。 |
+| 改变制品内容 | 同一卡、同一模型 ID，使用有效 GGUF 副本，末尾附加 32 个填充字节以改变制品指纹，保持实际权重张量。新 PID `206996` 首次调用预测为空。M3 有两条配置指纹不同的正式记录。 |
+| 更换物理 GPU | 保持原权重和 CUDA 配置，新 PID `62504` 使用 PCI `0000:06:00.0`。预测为空，实际观测 `545,259,520` 字节。公开查询显示同一配置指纹在两张物理卡各有一条独立记录。 |
+| 更换后端 | 保持原权重和 PCI `0000:06:00.0`，新 PID `207504` 切换到 Vulkan。预测为空，实际观测 `451,784,704` 字节，并形成第四条正式记录。 |
+| 原生加载失败 | 部署切换到可读取但无有效 GGUF 头的负例，PID `96680`。原生 `audiocpp_model_load` 返回状态 `3`，业务返回 `execution_failed / asset_execution_failed`。公开查询得到的四条完整记录在失败前后相同。 |
+| 资源释放 | 首个 CUDA 请求放行时该卡全卡专用占用 `830,603,264` 字节，终态采样为 `295,837,696` 字节。第二张卡的 CUDA 终态采样为 `274,866,176` 字节，切到 Vulkan 前降为 `183,877,632` 字节，Vulkan 终态为 `171,724,800` 字节。两个域卸载后实例域列表为空，`nvidia-smi` 显示两卡均为 9 MiB 和 0% 使用率。 |
+
+根库格式、Clippy 和资产单元测试通过（4 项通过，真实 Windows 环境用例按既有配置默认忽略）。Kernel 域默认与 `audio-cpp` 配置的 Clippy、Release 全目标构建通过。调度单元用例覆盖模型 ID、PCI 和驱动类型变化时的预测隔离。
+
+```powershell
+$env:LIBCLANG_PATH = 'G:/Development/Kernel-010-Integration-20270101/integration-local/native-tools/clang/native'
+$env:ATELIER_CLIENT = (Resolve-Path target/kernel-v0.1.1/atelier_client.dll).Path
+$env:ATELIER_NATIVE_BUILD = (Resolve-Path target/native/accelerated).Path
+cargo fmt --all -- --check
+cargo fmt --manifest-path kernel-domain/Cargo.toml --package atelier-engines-domain -- --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets -- -D warnings
+cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo test --locked --offline --features audio-cpp
+cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --release --features audio-cpp --all-targets
+./target/issue-13-run-m3.ps1 -VulkanOnly
+./target/issue-13-run-m3.ps1
+```
+
+两次调用本地脚本均执行提交中的 `windows_acceptance` 探针并输出 `M3_VERIFIED`。第一次单卡运行实例 `G:\Development\Engine13-M3-6849ae52`，在同卡另有负载时验证了 Vulkan 初次写入、重启复读、独立制品和失败不写。完整双卡运行的下列原始证据位于 `G:\Development\Engine13-M3-51db9d3b`，构建记录位于仓库 `target`。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `first-records.json` | `ea6b7a3141ac3cac695c6f975518067f3e42453c5c8c36aee057ccc75632e998` |
+| `same-config.json` | `680a020fbd99937b7a75f5f5eeadbdffa6bc4c96e39c282b4abf065f8efda6ce` |
+| `other-artifact-records.json` | `a51b958c6ea3d62228f08067a089ef67be234529b29dc2c6cd9c23a0a78490f1` |
+| `other-card-records.json` | `054bf541652eaa1f1e3f0a1f3fbf5101fc66324de1ecc89a2f5ee7630df9cc84` |
+| `vulkan-records.json` | `fd5872e7b8c88ff8feeb9eb53ee5ac054a36a69c050bd3e61b5e2f6c8e10bdd1` |
+| `native-failure.json` | `e18a2f3372719a0f391a61f52a0ca3cbba9700ccc14bd383abc96a82a287e8c0` |
+| `before-failure.json` | `bafb1f27c49e5ec65eebd3f3ebd69b53667d00144dbfcc26c3171a11b4f7f467` |
+| `after-failure.json` | `2bfdb69e778f4330fdc5e62e289ea388e8dabfa02bb67723aa4a918f3a455f1c` |
+| `wddm.csv` | `e09d71551f0570afc61970dc03d7fdd85c470080c55a450cf60a9a7f6d733450` |
+| `target/issue-13-m3-checks.log` | `13cfdc8acf556ee840052743aae541a137baa645cea776dcc3b6f03c532e7949` |
+
+本轮复验域进程重启，未重启 Kernel 宿主。CPU、同卡并发、显存压力和排队取消沿用上一轮的实际验收证据。跨模型 ID 的键隔离由调度单元测试覆盖，真实模型调用使用本工单的 HTDemucs。公开入口、生产配置及发版流程均未变更。
