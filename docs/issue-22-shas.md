@@ -82,3 +82,29 @@ python kernel-domain/examples/support/issue22_windows.py --runtime path/to/offic
 Windows x64 原始证据保留在 HUR 的独立验收实例目录和 `target/issue22-shas-probe`；真实回执 shas-cpu.stdout SHA-256 `36d4692c7a861ebd3deef5e500326f8d444577e695970238b0e5c1cf5c4fac7f`，acceptance-final.log SHA-256 `c94defacab2e6d7dd366b0404ab61f187c9a2e53696ea340f4d874255a15caa9`；VMFB 875,662,375 bytes。测试证据仅包含公开样本，不提交生产媒体、模型权重、运行产物或训练实验权重。
 
 结论：现有 IREE CPU 后端可以保持原权重和生产分段行为；Vulkan 未通过实际运行验证，CPU 性能低于实时，需业主选择是否接受当前 CPU 资产再合并，不将性能问题伪装为功能失败。
+## 2027-01-02 GPU 专项复核（业主要求暂不合并）
+
+**CUDA 后端真实推理确认成功**。本 PR 恢复草稿，现有 CPU 资产不合并。创建独立的现有 IREE CUDA HAL 接入依赖 [#43](https://github.com/CurioForges/domain-engines-native/issues/43)。
+
+- Vulkan 23:01 的 DEVICE_LOST 同时记录 Windows System nvlddmkm 事件 153；不把它解释成特定算子已证实崩溃，也不通过修改驱动 TDR 参数规避。
+- 固定 IREE 源码 KnownTargets.cpp 的 NVIDIA GPU target detail 表不含 sm_89；sm_89 编译报告 missing GPU target。ampere（编译器归一为 sm_80）动态默认编译在 Wav2Vec2 归一化向量分布遇到 “Cannot set layouts on a dynamically shaped iteration space”；固定窗口亦报 “failed to distribute”。禁用编译器的两个 vector distribution 优化后，原始动态形状 CPU 同一图可直接生成 CUDA 制品。不修改模型、权重、窗口或分段算法。
+- 使用同一 IREE commit、MSVC x64、CUDA 13.2.51 构建独立官方 `iree-run-module.exe`（SHA-256 `6a9603bb2bd67c4ea6e49af2e4370b324311c95db9cbc8c2f962812f4c75abdb2`），不换生产运行库；公开真实 SHAS 样本同一 F32 输入、原始参考。
+
+```powershell
+iree-compile shas-fx-lowered.mlirbc --iree-input-type=torch --iree-hal-target-device=cuda --iree-cuda-target=ampere --iree-codegen-llvmgpu-use-reduction-vector-distribution=false --iree-codegen-llvmgpu-use-vector-distribution=false -o shas-dynamic-ampere-legacy.cuda.vmfb
+iree-run-module --list_devices=cuda
+iree-run-module --device=cuda://GPU-9c9b45a9-0e6a-42db-75e0-b55e13fe6a41 --module=shas-dynamic-ampere-legacy.cuda.vmfb --function=main --input=1x320000xf32=@wave-320000.f32 --output=@cuda-320000.npy --print_statistics=true
+```
+
+动态 CUDA 制品 875,971,297 bytes，SHA-256 `e2dc6077415fad4d702f3fb6040f8804bb0bf46c9df0fe20f6fad68b76935db2`。两张卡 CUDA URI 与 nvidia-smi 对应；本轮真实模型只在 PCI 06:00.0 RTX 2000 Ada 执行。
+
+| 音频时长 | CUDA CLI 全进程耗时（包含加载、推理、输出） | 最大概率误差 | 0.5 阈值差异 |
+| --- | ---: | ---: | ---: |
+| 0.5s | 2.178s | 7.04e-7 | 0 |
+| 3s | 2.621s | 5.25e-6 | 0 |
+| 8.22s | 3.648s | 3.86e-5 | 0 |
+| 10.0002s | 4.086s | 3.98e-5 | 0 |
+| 20s | 9.933s | 3.41e-5 | 0 |
+
+20 秒峰值 IREE allocator DEVICE_LOCAL 1,560,516,488 字节（此为后端 allocator 统计，不作 Windows 权威显存数据）；所有调用完成后两张物理 GPU 占用恢复 101/89 MiB、利用率 0%。本轮没有新的 NV 驱动事件，未重启/切换生产实例。原始 NPY、CLI 日志及编译失败日志保留于本机隔离证据目录。当前仅证明 CUDA graph + IREE 原生工具接口可实际执行，不代表正式引擎域已支持 CUDA（构建、物理设备权威资源事实与准入仍是 #43 共享后端职责）。不通过在 SHAS 资产内部另建 CUDA 资源管理来规避。
+
