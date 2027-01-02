@@ -104,7 +104,7 @@ static DESCRIPTION: Description = Description {
     operations: OPERATIONS,
 };
 
-pub struct Llama(&'static Runtime);
+pub struct Llama(&'static Runtime, crate::windows_gpu::Facts);
 
 impl Llama {
     /// # Safety
@@ -118,7 +118,7 @@ impl Llama {
                     "llama.cpp runtime already uses another binary directory",
                 ));
             }
-            return Ok(Self(runtime));
+            return Ok(Self(runtime, Default::default()));
         }
         let library = open_dll(&directory, "atelier-llama-llama.dll")?;
         let api = unsafe { raw::Api::from_library(library) }
@@ -126,11 +126,14 @@ impl Llama {
         let ggml = Ggml::open(&directory, "llama")?;
         unsafe { api.llama_backend_init() };
         // GGML registration and the DLL lifetime are process-wide.
-        Ok(Self(RUNTIME.get_or_init(|| Runtime {
-            api,
-            ggml,
-            directory,
-        })))
+        Ok(Self(
+            RUNTIME.get_or_init(|| Runtime {
+                api,
+                ggml,
+                directory,
+            }),
+            Default::default(),
+        ))
     }
 }
 
@@ -221,10 +224,7 @@ impl Backend for Llama {
 
     fn devices(&self) -> Result<Inventory> {
         let _guard = NATIVE.read().unwrap();
-        Ok(Inventory {
-            devices: self.0.ggml.devices()?,
-            unavailable: vec![],
-        })
+        self.0.ggml.devices(&self.1)
     }
 
     fn load_selected(

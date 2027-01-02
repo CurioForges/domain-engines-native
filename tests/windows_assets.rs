@@ -295,7 +295,9 @@ fn cpu_assets() {
         ),
         Err(Error::Unsupported(_))
     ));
+    println!("CPU asset calls completed; shutting down dispatcher");
     scheduler.shutdown();
+    println!("CPU dispatcher shutdown completed");
 }
 
 type Opened = Arc<Mutex<Vec<(String, Vec<DeviceId>)>>>;

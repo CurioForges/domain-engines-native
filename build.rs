@@ -44,7 +44,23 @@ fn main() {
             .unwrap();
     }
 
-    // Both pinned GGML headers use the same device property layout through
+    if env::var_os("CARGO_FEATURE_AUDIO_CPP").is_some() {
+        let header = PathBuf::from("target/audio-cpp-v0.9.9/include/audiocpp.h");
+        println!("cargo:rerun-if-changed={}", header.display());
+        bindgen::Builder::default()
+            .header(header.to_str().unwrap())
+            .allowlist_function("audiocpp_.*")
+            .allowlist_var("AUDIOCPP_ABI_VERSION_.*")
+            .dynamic_library_name("Api")
+            .dynamic_link_require_all(true)
+            .generate_comments(false)
+            .generate()
+            .expect("generate bindings to the official audio.cpp v0.9.9 C header")
+            .write_to_file(out.join("audio-cpp.rs"))
+            .unwrap();
+    }
+
+    // The pinned GGML headers use the same device property layout through
     // device_id. Whisper's trailing device capability struct is larger.
     let ggml = sources.join("whisper/ggml/include/ggml-backend.h");
     println!("cargo:rerun-if-changed={}", ggml.display());
