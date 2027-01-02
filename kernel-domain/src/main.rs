@@ -2,7 +2,7 @@ use atelier_native_backends::{
     OffloadSplit,
     assets::{
         Business, Capability, Catalog, Delivery, Description, Route, Scheduler, Source,
-        models::{LlamaPlacement, LlamaText, TextTemplate, WhisperAudio},
+        models::{Beats, LlamaPlacement, LlamaText, TextTemplate, WhisperAudio},
     },
     llama,
 };
@@ -25,6 +25,7 @@ struct Deployment {
     qwen: Option<Qwen>,
     whisper_tiny_en: Option<PathBuf>,
     whisper_large_v3_q5_0: Option<WhisperLargeV3>,
+    beats_iter3_as2m_cpt2_f32: Option<BeatsDeployment>,
     #[cfg(feature = "audio-cpp")]
     htdemucs_q8_0: Option<SeparationDeployment>,
     #[cfg(feature = "audio-cpp")]
@@ -47,6 +48,13 @@ struct WhisperLargeV3 {
     bin: PathBuf,
     #[serde(default)]
     cuda: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BeatsDeployment {
+    vmfb: PathBuf,
+    fbank_lib: PathBuf,
 }
 
 #[cfg(feature = "audio-cpp")]
@@ -154,10 +162,26 @@ impl Deployment {
                 whisper.cuda,
             ))?;
         }
-        #[cfg(feature = "audio-cpp")]
         let mut profiles = BTreeMap::new();
-        #[cfg(not(feature = "audio-cpp"))]
-        let profiles = BTreeMap::new();
+        if let Some(deployment) = self.beats_iter3_as2m_cpt2_f32 {
+            let asset = Beats::f32(
+                Source::File(deployment.vmfb.clone()),
+                deployment.fbank_lib.clone(),
+            );
+            let config = asset.gpu_load_config();
+            let model = config["model"].as_str().expect("asset model").to_owned();
+            match digest(&deployment.fbank_lib)
+                .and_then(|library| profile_identity(&deployment.vmfb, vec![library], config))
+            {
+                Ok(profile) => {
+                    profiles.insert(model, profile);
+                }
+                Err(error) => {
+                    eprintln!("Cannot identify deployment for GPU load predictions: {error}")
+                }
+            }
+            catalog.register(asset)?;
+        }
         #[cfg(feature = "audio-cpp")]
         for (deployment, create) in [
             (
@@ -239,14 +263,6 @@ fn gpu_load_profile(
     device: &AudioDevice,
     config: serde_json::Value,
 ) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-
-    fn digest(path: &std::path::Path) -> std::io::Result<String> {
-        let mut hash = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
-    }
-
     let plugin = match device {
         AudioDevice::Cuda => "ggml-cuda.dll",
         AudioDevice::Vulkan => "ggml-vulkan.dll",
@@ -255,7 +271,23 @@ fn gpu_load_profile(
     let libraries = ["audiocpp.dll", "ggml.dll", "ggml-base.dll", plugin]
         .map(|library| digest(&libs.join(library)));
     let libraries = libraries.into_iter().collect::<std::io::Result<Vec<_>>>()?;
-    let identity = json!({"config":config,"weights":digest(gguf)?,"libraries":libraries});
+    profile_identity(gguf, libraries, config)
+}
+
+fn digest(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn profile_identity(
+    weights: &std::path::Path,
+    libraries: Vec<String>,
+    config: serde_json::Value,
+) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let identity = json!({"config":config,"weights":digest(weights)?,"libraries":libraries});
     Ok(format!("{:x}", Sha256::digest(identity.to_string())))
 }
 

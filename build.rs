@@ -60,6 +60,21 @@ fn main() {
             .unwrap();
     }
 
+    // The BEATs asset consumes a deliberately narrow, built native fbank C ABI.
+    let fbank_header = "native/kaldi-fbank/bridge.h";
+    println!("cargo:rerun-if-changed={fbank_header}");
+    bindgen::Builder::default()
+        .header(fbank_header)
+        .allowlist_function("atelier_fbank_.*")
+        .allowlist_type("atelier_fbank_result")
+        .dynamic_library_name("Api")
+        .dynamic_link_require_all(true)
+        .generate_comments(false)
+        .generate()
+        .expect("generate native fbank C binding")
+        .write_to_file(out.join("beats-fbank.rs"))
+        .unwrap();
+
     // The pinned GGML headers use the same device property layout through
     // device_id. Whisper's trailing device capability struct is larger.
     let ggml = sources.join("whisper/ggml/include/ggml-backend.h");
