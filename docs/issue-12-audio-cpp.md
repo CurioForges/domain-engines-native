@@ -158,3 +158,49 @@ GPU 补测替代上文“CUDA、Vulkan 未验证”的历史状态；模型资�
 - `issue12-pdh-poll-facts.log` 3807d6b7cf4b558b3bbc3d0f2896a22d0da7ff5ab6b023e4d67b6a7bafe6e9eb
 
 建议由现有底层 GGML 设备事实采集处使用同一 Windows 系统接口（同一块物理 GPU 不因 CUDA/Vulkan 后端改变资源事实）；不改调度算法，不增加业务域/服务/轮询线程。尚待业主确定本工单接入范围。
+
+### 业主确认统一 Windows GPU 资源事实后的正式实现（10:33）
+
+实现提交 `ffb2ebdc52b5141db367063eaa2b1af4c40179ff`。按 10:23 业主决策，在原 #12 PR 内收敛 GGML 设备事实来源：Rust 通过固定版本 Microsoft windows-rs 原生绑定（Windows SDK API）读取 DXGI 和 PDH；PCI/LUID 映射由 D3DKMT 提供，实际物理节点唯一才匹配。每次 `devices()` 读取当前系统专用显存占用，后端仅持有 native query/adapter 句柄，随正常作用域释放，没有新线程、全局锁、资源账本、轮询或调度补偿。CPU 仍用原生 CPU 内存事实。llama.cpp、whisper.cpp、audio.cpp 的 Windows GGML GPU 统一 WDDM 的专用显存 total/available；无法可靠关联的 GPU 仅报告原生设备，不把共享内存声明为专用显存。IREE HAL 尚无可信物理 GPU 身份，原有未知事实不改。公开处理器 29 个、调度策略和资产/会话语义均不变（`src/assets/scheduler.rs` 无变更）。
+
+初版 thread-local query 的真实资产回归在 CPU 调用后超过 60 秒无进展，已终止该隔离测试、保留原日志；CUDA GPU 测试退出也观察到延迟。改由各后端实例在正常作用域显式拥有并销毁 native query，最终 dispatcher 关闭、worker 退出和全部实际 GPU 资产回归完成，无修改测试通过条件。独立 query worker 退出从 3.32s（初版）到 0.25s（最终版，包含初始化，不作为门槛）。依据 [Microsoft DXGI 多线程与对象释放说明](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi) 避免依赖线程退出时的 DLL 清理。
+
+实际验收命令（上文固定包、依赖、样本及 LIBCLANG_PATH 均相同）：
+
+```powershell
+$env:ATELIER_NATIVE_BUILD=(Resolve-Path target/native/accelerated).Path
+$env:ATELIER_AUDIO_CPP_GPU_LIBS=(Resolve-Path target/audio-cpp-v0.9.9-vulkan/libs).Path
+$env:ATELIER_AUDIO_CPP_COMPARE_BUILTINS='1'
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp_gpu -- --ignored --nocapture
+Remove-Item Env:ATELIER_AUDIO_CPP_COMPARE_BUILTINS
+$env:ATELIER_AUDIO_CPP_GPU_LIBS=(Resolve-Path target/audio-cpp-v0.9.9-cuda13.3/libs).Path
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp_gpu -- --ignored --nocapture
+$env:ATELIER_TEST_GPU='1'
+cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
+cargo test --release --locked --offline --lib native_query_thread_exit -- --ignored --nocapture
+Remove-Item Env:ATELIER_TEST_GPU
+$env:ATELIER_NATIVE_BUILD=(Resolve-Path target/native/cpu).Path
+cargo test --locked --offline --features audio-cpp
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp -- --ignored --nocapture
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warnings
+```
+
+| 实际项目 | 结果 |
+| --- | --- |
+| Vulkan + llama/whisper CUDA 同进程、双卡物理身份事实 | 1/1 PASS，三后端两卡总量一致 16899899392 bytes，实际读取的可用量一致 16806248448 bytes；真实 Vulkan 两独显及核显直接推理 4 段，核显仅报告不可证明的专用资源；1.76s |
+| audio.cpp CUDA 13.3，两卡真实专用显存和原生放置 | 1/1 PASS，total 同上，真实 CUDA 两卡 115/63ms，各 4 段、释放；整项 0.59s |
+| 现役双卡模型资产回归（未改调度算法） | 1/1 PASS，Whisper 负载让 llama 观察同卡 free 16806248448→16672030720，已有 80% 预算、排队取消、双卡选择、会话关闭及回收行为均通过；CPU dispatcher 正常关闭，3.18s |
+| Windows native query worker 正常退出 | 1/1 PASS，0.25s |
+| CPU audio.cpp 真模型离线/流式 | 1/1 PASS，22.51/21.46ms，343 个原生事件，重新装载及句柄释放；0.06s |
+| 格式、clippy、默认单元检查 | 通过；默认硬件夹具为 ignored，以上分别显式实跑 |
+
+原始日志 SHA-256（最终实现）：
+- `target/issue-12-wddm-vulkan-cross-backend-final.log` 36ceef19eb80752f4fc70b1e4ae3f53b2eda920f34c28c0c9aa4182d2b687add
+- `target/issue-12-wddm-cuda-final.log` 3565edb187f0152f7bebd387c65b0dad5410b1b0077483479595145f92fc3ef8
+- `target/issue-12-wddm-assets-regression-final.log` 18b4a69727e308ea952d45c9fcb2380271d5b986a7c5c1268e86c207c1753d6d
+- `target/issue12-wddm-thread-exit-final.log` 6f71ad8b590619b08c96435a121f3054cbf51e4163bfa6935f0b66bad2fae46f
+- `target/issue12-wddm-cpu-final.log` 4b771f881ec354f971f147e31d5a8d1843d8b3b67aec4d0671f56f1131d80334
+- `target/issue12-wddm-default-tests.log` 02f215831396958dab665d57695bd070454f31a54b2e468e9092e17d6703343b
+
+截至本轮，#12 的 VAD 原生设备事实、真实音频执行和资源释放已验收；仍未接入 #13–15，未重复验证上游算法、其他硬件厂商、生产部署。上述研究阶段“尚未修复”已由本节实现及实证取代。
