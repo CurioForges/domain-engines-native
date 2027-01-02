@@ -1,4 +1,7 @@
 //! Caller for the pinned Windows Kernel, using the public engines routes.
+#[path = "support/whisper_large_v3.rs"]
+mod whisper_large_v3;
+
 use atelier_native as abi;
 use serde_json::{Value, json};
 use std::{
@@ -34,13 +37,19 @@ static ACTIVITY: std::sync::LazyLock<(Mutex<Activity>, Condvar)> =
     std::sync::LazyLock::new(|| (Mutex::new(Activity::default()), Condvar::new()));
 
 fn wait<T>(read: impl Fn(&Activity) -> Option<T>) -> T {
+    wait_for(Duration::from_secs(12), read)
+}
+
+fn wait_for<T>(timeout: Duration, read: impl Fn(&Activity) -> Option<T>) -> T {
     let (state, wake) = &*ACTIVITY;
     let (state, _) = wake
-        .wait_timeout_while(state.lock().unwrap(), Duration::from_secs(12), |state| {
+        .wait_timeout_while(state.lock().unwrap(), timeout, |state| {
             read(state).is_none()
         })
         .unwrap();
-    read(&state).expect("acceptance callback made no progress")
+    let result = read(&state);
+    drop(state);
+    result.expect("acceptance callback made no progress")
 }
 
 fn record(update: impl FnOnce(&mut Activity)) {
@@ -555,7 +564,14 @@ abi::callback!(start, |scope, _| {
 
 abi::callback!(exercise, |scope, value: Value| {
     let waveform = value["data"]["waveform"].as_str().unwrap();
-    Ok(Some(abi::ok(&verify(scope, waveform))?))
+    let result = match (
+        value["data"]["mandarin_waveform"].as_str(),
+        value["data"]["stop_waveform"].as_str(),
+    ) {
+        (Some(mandarin), Some(stop)) => whisper_large_v3::verify(scope, waveform, mandarin, stop),
+        _ => verify(scope, waveform),
+    };
+    Ok(Some(abi::ok(&result)?))
 });
 
 fn main() -> Result<(), abi::Error> {
@@ -566,7 +582,7 @@ fn main() -> Result<(), abi::Error> {
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"}}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);

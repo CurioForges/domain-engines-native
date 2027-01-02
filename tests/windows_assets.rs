@@ -124,32 +124,7 @@ fn cpu_assets() {
         delivery: Delivery::Stream,
     };
     catalog
-        .register(WhisperAudio {
-            description: Description {
-                model: "whisper/tiny-en-q5".into(),
-                revision: "tiny.en".into(),
-                weight_precision: "Q5_1".into(),
-                capabilities: [audio, audio_stream]
-                    .into_iter()
-                    .map(|route| Capability {
-                        route,
-                        session: false,
-                        intent: Some("understand"),
-                        conditions: None,
-                        special: None,
-                    })
-                    .collect(),
-            },
-            source: file("ggml-tiny.en-q5_1.bin"),
-            host_bytes: 256 * MIB,
-            model: whisper::ModelOptions {
-                flash_attn: Some(false),
-            },
-            options: whisper::FullOptions {
-                n_threads: Some(2),
-                ..Default::default()
-            },
-        })
+        .register(WhisperAudio::tiny_en_q5_1(file("ggml-tiny.en-q5_1.bin")))
         .unwrap();
     let scheduler = builtin(catalog);
     assert_eq!(

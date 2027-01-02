@@ -4,7 +4,7 @@ use atelier_native_backends::{
         Business, Capability, Catalog, Delivery, Description, Route, Scheduler, Source,
         models::{LlamaPlacement, LlamaText, TextTemplate, WhisperAudio},
     },
-    llama, whisper,
+    llama,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -17,6 +17,7 @@ const MIB: u64 = 1024 * 1024;
 struct Deployment {
     qwen: Option<Qwen>,
     whisper_tiny_en: Option<PathBuf>,
+    whisper_large_v3_q5_0: Option<WhisperLargeV3>,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +26,14 @@ struct Qwen {
     gguf: PathBuf,
     #[serde(default)]
     cuda_cards: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhisperLargeV3 {
+    bin: PathBuf,
+    #[serde(default)]
+    cuda: bool,
 }
 
 impl Deployment {
@@ -81,24 +90,13 @@ impl Deployment {
             })?;
         }
         if let Some(path) = self.whisper_tiny_en {
-            catalog.register(WhisperAudio {
-                description: Description {
-                    model: "whisper/tiny-en-q5".into(),
-                    revision: "tiny.en".into(),
-                    weight_precision: "Q5_1".into(),
-                    capabilities: [Delivery::Single, Delivery::Stream].into_iter().map(|delivery| Capability {
-                        route: Route { business: Business::Audio, delivery },
-                        session: false,
-                        intent: Some("understand"),
-                        conditions: Some(json!({"audio":{"format":"WAV PCM16","channels":1,"sample_rate_hz":16000},"language":"en"})),
-                        special: None,
-                    }).collect(),
-                },
-                source: Source::File(path),
-                host_bytes: 256 * MIB,
-                model: whisper::ModelOptions { flash_attn: Some(false) },
-                options: whisper::FullOptions { n_threads: Some(2), ..Default::default() },
-            })?;
+            catalog.register(WhisperAudio::tiny_en_q5_1(Source::File(path)))?;
+        }
+        if let Some(whisper) = self.whisper_large_v3_q5_0 {
+            catalog.register(WhisperAudio::large_v3_q5_0(
+                Source::File(whisper.bin),
+                whisper.cuda,
+            ))?;
         }
         Ok(catalog)
     }
