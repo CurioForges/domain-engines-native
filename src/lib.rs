@@ -400,7 +400,11 @@ impl Registry {
         Ok(registry)
     }
 
-    unsafe fn open_builtin(&mut self, id: &str) -> Result<()> {
+    /// Register one backend from the native build.
+    ///
+    /// # Safety
+    /// The native build must contain the trusted DLLs used to build this crate.
+    pub unsafe fn open_builtin(&mut self, id: &str) -> Result<()> {
         let root = Path::new(env!("ATELIER_NATIVE_BUILD"));
         match id {
             "llama.cpp" => self.register(unsafe { llama::Llama::open(&root.join("llama/bin")) }?),

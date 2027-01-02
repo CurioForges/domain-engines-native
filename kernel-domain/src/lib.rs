@@ -192,6 +192,14 @@ abi::callback!(infer, |scope, value| {
                 let reporter = reporter.clone();
                 move |event| reporter.observe(event)
             })),
+            stage: Some(Arc::new(move || {
+                abi::new_staging_file(scope)
+                    .and_then(accepted)
+                    .map_err(|error| Error::OutputPublishFailed(error.to_string()))?
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| Error::OutputPublishFailed("missing C4 staging path".into()))
+            })),
             publish: Some(Arc::new(move |logical, staging| {
                 abi::put_object(scope, logical, staging)
                     .and_then(accepted)

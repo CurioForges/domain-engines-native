@@ -202,13 +202,7 @@ impl AudioCpp {
     }
 
     pub fn request(&self) -> Result<Request> {
-        let raw = handle("audiocpp_request_create", unsafe {
-            self.runtime.api.audiocpp_request_create()
-        })?;
-        Ok(Request {
-            api: &self.runtime.api,
-            raw,
-        })
+        Request::new()
     }
 }
 
@@ -524,6 +518,18 @@ impl Drop for Request {
 }
 
 impl Request {
+    /// Create a native request after the process has opened audio.cpp.
+    pub fn new() -> Result<Self> {
+        let api = &RUNTIME
+            .get()
+            .ok_or(Error::Invalid("audio.cpp runtime has not been opened"))?
+            .api;
+        let raw = handle("audiocpp_request_create", unsafe {
+            api.audiocpp_request_create()
+        })?;
+        Ok(Self { api, raw })
+    }
+
     pub fn set_text(&mut self, text: &str, language: Option<&str>) -> Result<()> {
         let text = c_string(text)?;
         let language = language.map(c_string).transpose()?;

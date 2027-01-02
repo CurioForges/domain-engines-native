@@ -3,6 +3,9 @@ name = "atelier-engines-domain"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+audio-cpp = ["atelier-native-backends/audio-cpp"]
+
 [dependencies]
 atelier-native = { path = "../target/kernel-v0.1.1/bindings/rust" }
 atelier-native-backends = { path = ".." }

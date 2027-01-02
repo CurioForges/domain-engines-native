@@ -10,6 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{env, fs, path::PathBuf};
 
+#[cfg(feature = "audio-cpp")]
+use atelier_native_backends::{Registry, assets::models::HTDemucs, audio_cpp::AudioCpp};
+
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -18,6 +21,8 @@ struct Deployment {
     qwen: Option<Qwen>,
     whisper_tiny_en: Option<PathBuf>,
     whisper_large_v3_q5_0: Option<WhisperLargeV3>,
+    #[cfg(feature = "audio-cpp")]
+    htdemucs_q8_0: Option<HTDemucsDeployment>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +39,14 @@ struct WhisperLargeV3 {
     bin: PathBuf,
     #[serde(default)]
     cuda: bool,
+}
+
+#[cfg(feature = "audio-cpp")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HTDemucsDeployment {
+    gguf: PathBuf,
+    libs: PathBuf,
 }
 
 impl Deployment {
@@ -98,6 +111,10 @@ impl Deployment {
                 whisper.cuda,
             ))?;
         }
+        #[cfg(feature = "audio-cpp")]
+        if let Some(demucs) = self.htdemucs_q8_0 {
+            catalog.register(HTDemucs::q8_0(Source::File(demucs.gguf)))?;
+        }
         Ok(catalog)
     }
 }
@@ -107,7 +124,28 @@ fn main() -> Result<(), atelier_native::Error> {
         .nth(1)
         .ok_or("usage: atelier-engines-domain <deployment.json>")?;
     let deployment: Deployment = serde_json::from_slice(&fs::read(config)?)?;
+    #[cfg(feature = "audio-cpp")]
+    let audio_libs = deployment
+        .htdemucs_q8_0
+        .as_ref()
+        .map(|demucs| demucs.libs.clone());
     let catalog = deployment.catalog()?;
+    #[cfg(feature = "audio-cpp")]
+    if let Some(libs) = audio_libs {
+        let scheduler = Scheduler::start(catalog, move |backend| unsafe {
+            let mut registry = Registry::default();
+            match backend {
+                None => {
+                    registry = Registry::with_builtins()?;
+                    registry.register(AudioCpp::open(&libs)?)?;
+                }
+                Some("audio.cpp") => registry.register(AudioCpp::open(&libs)?)?,
+                Some(id) => registry.open_builtin(id)?,
+            }
+            Ok(registry)
+        })?;
+        return atelier_engines_domain::run(scheduler);
+    }
     // The build embeds the path to the trusted, pinned native libraries.
     let scheduler = unsafe { Scheduler::with_builtins(catalog)? };
     atelier_engines_domain::run(scheduler)

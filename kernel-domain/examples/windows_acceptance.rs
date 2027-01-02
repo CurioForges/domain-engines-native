@@ -1,4 +1,7 @@
 //! Caller for the pinned Windows Kernel, using the public engines routes.
+#[cfg(feature = "audio-cpp")]
+#[path = "support/htdemucs.rs"]
+mod htdemucs;
 #[path = "support/whisper_large_v3.rs"]
 mod whisper_large_v3;
 
@@ -27,6 +30,8 @@ struct Activity {
     chunks: Vec<Value>,
     receipts: Vec<Value>,
     done: Option<Value>,
+    #[cfg(feature = "audio-cpp")]
+    separation: Option<Value>,
     events: Vec<Value>,
     logs: Vec<Value>,
     held: bool,
@@ -564,6 +569,10 @@ abi::callback!(start, |scope, _| {
 
 abi::callback!(exercise, |scope, value: Value| {
     let waveform = value["data"]["waveform"].as_str().unwrap();
+    #[cfg(feature = "audio-cpp")]
+    if let Some(mono) = value["data"]["htdemucs_mono_waveform"].as_str() {
+        return Ok(Some(abi::ok(&htdemucs::verify(scope, waveform, mono))?));
+    }
     let result = match (
         value["data"]["mandarin_waveform"].as_str(),
         value["data"]["stop_waveform"].as_str(),
@@ -582,7 +591,7 @@ fn main() -> Result<(), abi::Error> {
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);

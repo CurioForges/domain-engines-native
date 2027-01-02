@@ -15,6 +15,7 @@ pub use scheduler::{Job, Request, Scheduler};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Emit = dyn Fn(Value) -> Result<()> + Send + Sync;
+pub type Stage = dyn Fn() -> Result<String> + Send + Sync;
 pub type Publish = dyn Fn(&str, &str) -> Result<Value> + Send + Sync;
 pub type Observe = dyn Fn(Observation<'_>) + Send + Sync;
 
@@ -27,6 +28,8 @@ pub enum Observation<'a> {
 #[derive(Default)]
 pub struct Services {
     pub observe: Option<Arc<Observe>>,
+    /// Allocate a relative C4 staging path for an output file.
+    pub stage: Option<Arc<Stage>>,
     /// Publish a closed staging file under a logical C4 path.
     pub publish: Option<Arc<Publish>>,
 }

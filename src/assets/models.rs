@@ -1,4 +1,11 @@
 //! Native model adapters for the asset catalog.
+#[cfg(feature = "audio-cpp")]
+mod htdemucs;
+mod wave;
+
+#[cfg(feature = "audio-cpp")]
+pub use htdemucs::HTDemucs;
+
 use super::{
     Adapter, Business, Capability, Context, Delivery, Description, DeviceDemand, Emit, Error,
     Observation, Plan, Result, Route, RunError, Services, Source, scheduler::check_stop,
@@ -671,48 +678,12 @@ fn segment_json(segment: &whisper::Segment) -> Value {
 }
 
 fn wave_samples(wav: &[u8]) -> Result<Vec<f32>> {
-    if wav.get(..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
-        return Err(Error::UnsupportedCondition(
-            "Whisper input expects a PCM WAV",
-        ));
-    }
-    let mut rest = &wav[12..];
-    let mut format = None;
-    let mut data = None;
-    while let Some((header, chunks)) = rest.split_at_checked(8) {
-        let len = u32::from_le_bytes(header[4..].try_into().expect("chunk size")) as usize;
-        let Some((chunk, tail)) = chunks.split_at_checked(len) else {
-            return Err(Error::InvalidInput("truncated WAV chunk"));
-        };
-        match &header[..4] {
-            b"fmt " => format = Some(chunk),
-            b"data" => data = Some(chunk),
-            _ => {}
-        }
-        if format.is_some() && data.is_some() {
-            break;
-        }
-        rest = tail
-            .get(len % 2..)
-            .ok_or(Error::InvalidInput("WAV chunk padding"))?;
-    }
-    let format = format
-        .and_then(|chunk| chunk.get(..16))
-        .ok_or(Error::InvalidInput("WAV format"))?;
-    let data = data.ok_or(Error::InvalidInput("WAV samples"))?;
-    if format[..4] != [1, 0, 1, 0]
-        || format[4..8] != whisper::SAMPLE_RATE.to_le_bytes()
-        || format[14..16] != [16, 0]
-    {
-        return Err(Error::UnsupportedCondition(
-            "Whisper requires 16 kHz mono PCM16 WAV",
-        ));
-    }
-    if data.is_empty() || data.len() % 2 != 0 {
-        return Err(Error::InvalidInput("incomplete WAV samples"));
-    }
-    Ok(data
-        .chunks_exact(2)
-        .map(|sample| f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0)
-        .collect())
+    wave::read_pcm16(
+        wav,
+        whisper::SAMPLE_RATE,
+        &[1],
+        "Whisper input expects a PCM WAV",
+        "Whisper requires 16 kHz mono PCM16 WAV",
+    )
+    .map(|wave| wave.samples)
 }
