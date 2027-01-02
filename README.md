@@ -20,6 +20,8 @@ Atelier next-generation native engine domain, independent Windows-first model-as
 
 设备列表来自 GGML 或 IREE HAL。GGML 设备选择符只在对应后端的当前注册表有效。IREE 使用驱动及原生设备路径，并可同时报告不可用驱动和可用设备。IREE 的通用设备枚举无容量和可用字节字段。资源和显存未知值用 `None` 表示。
 
+Windows 上，GGML 的 CUDA/Vulkan 等设备由同一 WDDM 事实接口提供专用显存总量及实际可用量：DXGI DedicatedVideoMemory、PCI/LUID 唯一对应、PDH Dedicated Usage。资源调度直接消费这一实时事实；共享内存不计入专用显存。查询句柄由后端本身持有，随其释放，不缓存显存占用。
+
 audio.cpp 通过 Cargo 的 `audio-cpp` 特性启用，并由内部调用方显式注册。固定版本、Windows 实测及支持范围见 [#12 audio.cpp 后端](docs/issue-12-audio-cpp.md)。
 
 权重、执行状态、VM module、session 和 buffer view 由 Rust 所有。依赖资源由句柄持有至最后一次使用，执行入口通过 `&mut self` 串行访问同一 context/state/session。原生资源不跨 Rust 线程移动，`StopToken` 可从其他线程发出停止请求。GGML 两套 DLL import 名独立。进程持有已初始化的 GGML 动态库，装载与会写全局状态的初始化和普通调用互斥。回调同步交付原生事件，回调必须返回后调用才能继续。

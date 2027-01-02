@@ -1,4 +1,4 @@
-use crate::{Device, DeviceId, DeviceKind, DeviceUse, Error, Result};
+use crate::{Device, DeviceId, DeviceKind, DeviceUse, Error, Inventory, Result};
 use libloading::Library;
 use libloading::os::windows::{
     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library as WindowsLibrary,
@@ -74,7 +74,7 @@ impl Ggml {
         Ok((unsafe { native_string(name(owner)) }, index))
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
+    pub fn devices(&self, windows: &crate::windows_gpu::Facts) -> Result<Inventory> {
         let properties = symbol::<unsafe extern "C" fn(RawDevice, *mut raw::ggml_backend_dev_props)>(
             &self.base,
             b"ggml_backend_dev_get_props\0",
@@ -87,7 +87,7 @@ impl Ggml {
             &self.base,
             b"ggml_backend_reg_name\0",
         )?;
-        Ok(self
+        let mut devices: Vec<_> = self
             .raw_devices()?
             .into_iter()
             .enumerate()
@@ -112,6 +112,9 @@ impl Ggml {
                     DeviceKind::Gpu | DeviceKind::IntegratedGpu => DeviceUse::Offload,
                     _ => DeviceUse::ReportedOnly,
                 };
+                // GPU capacity/usage originates only from Windows WDDM below.
+                let native_memory =
+                    !matches!(kind, DeviceKind::Gpu | DeviceKind::IntegratedGpu) && total != 0;
                 Device {
                     id: DeviceId(index.to_string()),
                     native_id,
@@ -120,11 +123,50 @@ impl Ggml {
                     kind,
                     selection,
                     physical_id,
-                    total_bytes: (total != 0).then_some(total as u64),
-                    available_bytes: (total != 0).then_some(free as u64),
+                    total_bytes: native_memory.then_some(total as u64),
+                    available_bytes: native_memory.then_some(free as u64),
                 }
             })
-            .collect())
+            .collect();
+        let mut unavailable = vec![];
+        if devices
+            .iter()
+            .any(|device| matches!(device.kind, DeviceKind::Gpu | DeviceKind::IntegratedGpu))
+        {
+            let facts = match windows.snapshot() {
+                Ok(facts) => facts,
+                Err(error) => {
+                    unavailable.push(("Windows WDDM".into(), error));
+                    Default::default()
+                }
+            };
+            for device in &mut devices {
+                if !matches!(device.kind, DeviceKind::Gpu | DeviceKind::IntegratedGpu) {
+                    continue;
+                }
+                let memory = device
+                    .physical_id
+                    .as_deref()
+                    .and_then(crate::windows_gpu::PciAddress::parse)
+                    .and_then(|pci| facts.get(&pci));
+                if let Some(memory) = memory {
+                    device.total_bytes = Some(memory.total);
+                    device.available_bytes = Some(memory.available);
+                } else {
+                    device.selection = DeviceUse::ReportedOnly;
+                    device.total_bytes = None;
+                    device.available_bytes = None;
+                    unavailable.push((
+                        device.native_id.clone(),
+                        Error::Unsupported("Windows dedicated GPU memory facts unavailable"),
+                    ));
+                }
+            }
+        }
+        Ok(Inventory {
+            devices,
+            unavailable,
+        })
     }
 
     pub fn require_row_split(&self, ids: &[DeviceId], explicit_weights: bool) -> Result<()> {

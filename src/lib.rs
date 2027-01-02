@@ -7,6 +7,7 @@ pub mod llama;
 pub mod whisper;
 
 mod ggml;
+mod windows_gpu;
 
 use std::{
     any::Any,

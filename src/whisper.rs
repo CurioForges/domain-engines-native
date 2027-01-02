@@ -68,7 +68,7 @@ static DESCRIPTION: Description = Description {
     operations: OPERATIONS,
 };
 
-pub struct Whisper(&'static Runtime);
+pub struct Whisper(&'static Runtime, crate::windows_gpu::Facts);
 
 impl Whisper {
     /// # Safety
@@ -82,17 +82,20 @@ impl Whisper {
                     "whisper.cpp runtime already uses another binary directory",
                 ));
             }
-            return Ok(Self(runtime));
+            return Ok(Self(runtime, Default::default()));
         }
         let library = open_dll(&directory, "atelier-whisper-whisper.dll")?;
         let api = unsafe { raw::Api::from_library(library) }
             .map_err(|err| Error::native("whisper.cpp C ABI", None, err.to_string()))?;
         let ggml = Ggml::open(&directory, "whisper")?;
-        Ok(Self(RUNTIME.get_or_init(|| Runtime {
-            api,
-            ggml,
-            directory,
-        })))
+        Ok(Self(
+            RUNTIME.get_or_init(|| Runtime {
+                api,
+                ggml,
+                directory,
+            }),
+            Default::default(),
+        ))
     }
 }
 
@@ -108,10 +111,7 @@ impl Backend for Whisper {
 
     fn devices(&self) -> Result<Inventory> {
         let _guard = NATIVE.read().unwrap();
-        Ok(Inventory {
-            devices: self.0.ggml.devices()?,
-            unavailable: vec![],
-        })
+        self.0.ggml.devices(&self.1)
     }
 
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {

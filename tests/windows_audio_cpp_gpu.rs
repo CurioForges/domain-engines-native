@@ -36,16 +36,18 @@ fn windows_audio_cpp_gpu_placement() {
         })
         .unwrap();
     let input = Input::Run(request);
-    let mut registry = Registry::default();
+    let compare_builtins = std::env::var_os("ATELIER_AUDIO_CPP_COMPARE_BUILTINS").is_some();
+    let mut registry = if compare_builtins {
+        unsafe { Registry::with_builtins() }.unwrap()
+    } else {
+        Registry::default()
+    };
     registry.register(native).unwrap();
     let backend = registry.get("audio.cpp").unwrap();
     let devices = backend.devices().unwrap().devices;
     let gpus: Vec<_> = devices
         .iter()
-        .filter(|device| {
-            matches!(device.kind, DeviceKind::Gpu | DeviceKind::IntegratedGpu)
-                && device.selection == DeviceUse::Offload
-        })
+        .filter(|device| matches!(device.kind, DeviceKind::Gpu | DeviceKind::IntegratedGpu))
         .collect();
     println!("native devices {devices:?}");
     assert!(
@@ -64,8 +66,45 @@ fn windows_audio_cpp_gpu_placement() {
     };
     let mut placements = std::collections::BTreeSet::new();
     for gpu in &gpus {
-        assert!(gpu.total_bytes.is_some_and(|bytes| bytes > 0));
-        assert!(gpu.available_bytes.is_some_and(|bytes| bytes > 0));
+        if gpu.kind == DeviceKind::Gpu && gpu.physical_id.is_some() {
+            assert_eq!(
+                gpu.selection,
+                DeviceUse::Offload,
+                "identified discrete GPU must have WDDM facts"
+            );
+        }
+        if gpu.selection == DeviceUse::Offload {
+            let total = gpu.total_bytes.expect("system dedicated total");
+            let free = gpu.available_bytes.expect("system dedicated available");
+            assert!(total > 0 && free <= total);
+            if compare_builtins && gpu.kind == DeviceKind::Gpu {
+                for id in ["llama.cpp", "whisper.cpp"] {
+                    let other = registry
+                        .get(id)
+                        .unwrap()
+                        .devices()
+                        .unwrap()
+                        .devices
+                        .into_iter()
+                        .find(|device| {
+                            device.physical_id.is_some() && device.physical_id == gpu.physical_id
+                        })
+                        .expect("same physical GPU in accelerated builtins");
+                    assert_eq!(other.total_bytes, gpu.total_bytes);
+                    assert!(other.available_bytes.is_some_and(|free| free <= total));
+                    println!(
+                        "{id} same PCI {:?}, total {:?}, available {:?}",
+                        gpu.physical_id, other.total_bytes, other.available_bytes
+                    );
+                }
+            }
+        } else {
+            // A native GPU may execute directly without providing a unique
+            // schedulable physical memory fact (e.g. UMA with no PCI identity).
+            assert_eq!(gpu.selection, DeviceUse::ReportedOnly);
+            assert!(gpu.total_bytes.is_none() && gpu.available_bytes.is_none());
+        }
+
         let free = || {
             backend
                 .devices()

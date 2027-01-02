@@ -129,6 +129,7 @@ static OPEN: Mutex<()> = Mutex::new(());
 pub struct AudioCpp {
     runtime: &'static Runtime,
     registry: NonNull<raw::audiocpp_registry>,
+    windows: crate::windows_gpu::Facts,
 }
 
 impl AudioCpp {
@@ -175,6 +176,7 @@ impl AudioCpp {
         Ok(Self {
             runtime,
             registry: handle("audiocpp_registry_create", registry)?,
+            windows: Default::default(),
         })
     }
 
@@ -235,16 +237,13 @@ impl Backend for AudioCpp {
     }
 
     fn devices(&self) -> Result<Inventory> {
-        let mut devices = self.runtime.ggml.devices()?;
-        for device in &mut devices {
+        let mut inventory = self.runtime.ggml.devices(&self.windows)?;
+        for device in &mut inventory.devices {
             if backend_name(&device.driver).is_none() {
                 device.selection = DeviceUse::ReportedOnly;
             }
         }
-        Ok(Inventory {
-            devices,
-            unavailable: vec![],
-        })
+        Ok(inventory)
     }
 
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {
