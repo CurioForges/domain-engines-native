@@ -323,6 +323,26 @@ impl Reporter {
             }
             Observation::LoadFraction(fraction) => self.progress(0, f64::from(fraction)),
             Observation::RunPercent(percent) => self.progress(1, f64::from(percent) / 100.0),
+            Observation::GpuLoadChecked {
+                physical_id,
+                predicted_bytes,
+                observed_bytes,
+                total_bytes,
+                available_bytes,
+                committed_bytes,
+                admitted,
+            } => {
+                let facts = json!({
+                    "physical_id":physical_id, "predicted_bytes":predicted_bytes,
+                    "observed_bytes":observed_bytes, "total_bytes":total_bytes, "available_bytes":available_bytes,
+                    "committed_bytes":committed_bytes, "admitted":admitted,
+                });
+                self.log(
+                    "info",
+                    &format!("Native GPU load checked {facts}"),
+                    &json!({"message_id":self.id}),
+                );
+            }
         }
     }
 

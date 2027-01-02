@@ -331,7 +331,7 @@ impl Adapter for Probe {
                     let [demand] = plan.devices.as_mut_slice() else {
                         panic!("the deferred fixture uses one device");
                     };
-                    demand.bytes += self.deferred_bytes;
+                    demand.bytes = demand.bytes.map(|bytes| bytes + self.deferred_bytes);
                     demand.deferred_bytes = self.deferred_bytes;
                 }
                 plan

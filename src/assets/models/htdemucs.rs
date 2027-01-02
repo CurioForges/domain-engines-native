@@ -20,6 +20,7 @@ const WORKSPACE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 pub struct HTDemucs {
     description: Description,
     source: Source,
+    gpu_driver: Option<&'static str>,
 }
 
 impl HTDemucs {
@@ -80,7 +81,13 @@ impl HTDemucs {
                 }],
             },
             source,
+            gpu_driver: None,
         }
+    }
+
+    pub fn on_gpu(mut self, driver: &'static str) -> Self {
+        self.gpu_driver = Some(driver);
+        self
     }
 }
 
@@ -94,13 +101,24 @@ impl Adapter for HTDemucs {
     }
 
     fn plans(&self, devices: &[Device]) -> Vec<Plan> {
-        // v0.9.9 does not expose the GPU session's initial allocation demand.
         devices
             .iter()
-            .filter(|device| device.selection == DeviceUse::Host)
-            .map(|device| Plan {
-                devices: vec![DeviceDemand::eager(device.id.clone(), WORKSPACE_BYTES)],
-                split: None,
+            .filter_map(|device| {
+                let demand = match self.gpu_driver {
+                    Some(driver)
+                        if device.selection == DeviceUse::Offload && device.driver == driver =>
+                    {
+                        DeviceDemand::confirm_gpu(device.id.clone())
+                    }
+                    None if device.selection == DeviceUse::Host => {
+                        DeviceDemand::eager(device.id.clone(), WORKSPACE_BYTES)
+                    }
+                    _ => return None,
+                };
+                Some(Plan {
+                    devices: vec![demand],
+                    split: None,
+                })
             })
             .collect()
     }
@@ -123,15 +141,36 @@ impl Adapter for HTDemucs {
             Control::default(),
         )?;
         check_stop(stop)?;
-        let execution = loaded.prepare(Prepare {
-            devices: std::slice::from_ref(&plan.devices[0].device),
-            options: &SessionOptions {
-                task: "sep".into(),
-                mode: Mode::Offline,
-                threads: 4,
-                options: [("htdemucs.weight_type".into(), "f32".into())].into(),
-            },
-        })?;
+        let execution = loaded
+            .prepare(Prepare {
+                devices: std::slice::from_ref(&plan.devices[0].device),
+                options: &SessionOptions {
+                    task: "sep".into(),
+                    mode: Mode::Offline,
+                    threads: 4,
+                    options: if self.gpu_driver.is_none() {
+                        [("htdemucs.weight_type".into(), "f32".into())].into()
+                    } else {
+                        Default::default()
+                    },
+                },
+            })
+            .map_err(|error| {
+                if self.gpu_driver.is_some()
+                    && matches!(
+                        audio_cpp::session_runtime_detail(&error),
+                        Some(
+                            "failed to allocate HTDemucs graph buffer"
+                                | "failed to allocate htdemucs.weights backend weight buffer"
+                                | "failed to allocate htdemucs.constants constant tensor cache"
+                        )
+                    )
+                {
+                    Error::ResourceUnavailable
+                } else {
+                    error.into()
+                }
+            })?;
         // The native session holds the model and registry until session destruction.
         Ok(Box::new(Separation(execution)))
     }

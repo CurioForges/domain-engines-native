@@ -47,6 +47,18 @@ struct WhisperLargeV3 {
 struct HTDemucsDeployment {
     gguf: PathBuf,
     libs: PathBuf,
+    #[serde(default)]
+    device: HTDemucsDevice,
+}
+
+#[cfg(feature = "audio-cpp")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HTDemucsDevice {
+    #[default]
+    Cpu,
+    Cuda,
+    Vulkan,
 }
 
 impl Deployment {
@@ -113,7 +125,12 @@ impl Deployment {
         }
         #[cfg(feature = "audio-cpp")]
         if let Some(demucs) = self.htdemucs_q8_0 {
-            catalog.register(HTDemucs::q8_0(Source::File(demucs.gguf)))?;
+            let asset = HTDemucs::q8_0(Source::File(demucs.gguf));
+            catalog.register(match demucs.device {
+                HTDemucsDevice::Cpu => asset,
+                HTDemucsDevice::Cuda => asset.on_gpu("CUDA"),
+                HTDemucsDevice::Vulkan => asset.on_gpu("Vulkan"),
+            })?;
         }
         Ok(catalog)
     }

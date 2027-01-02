@@ -240,6 +240,10 @@ impl Backend for AudioCpp {
         Ok(inventory)
     }
 
+    fn process_gpu_bytes(&self, physical_id: &str) -> Option<u64> {
+        self.windows.process_bytes(physical_id)
+    }
+
     fn load(&self, request: Load<'_>, control: Control<'_>) -> Result<Box<dyn Loaded>> {
         control.before_call(Stop::Unsupported, Progress::Unsupported, Delivery::Single)?;
         if !request.devices.is_empty() {
@@ -844,6 +848,17 @@ fn check(api: &raw::Api, operation: &'static str, status: raw::audiocpp_status) 
         Err(Error::native(operation, i64::from(status), unsafe {
             native_string(api.audiocpp_last_error())
         }))
+    }
+}
+
+pub(crate) fn session_runtime_detail(error: &Error) -> Option<&str> {
+    match error {
+        Error::Native {
+            operation: "audiocpp_session_create",
+            code: Some(code),
+            detail,
+        } if *code == i64::from(raw::audiocpp_status_AUDIOCPP_ERR_RUNTIME) => Some(detail),
+        _ => None,
     }
 }
 

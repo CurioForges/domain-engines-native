@@ -22,11 +22,60 @@ fn plan(device: &Device, bytes: u64, deferred_bytes: u64) -> Plan {
     Plan {
         devices: vec![DeviceDemand {
             device: device.id.clone(),
-            bytes,
+            bytes: Some(bytes),
             deferred_bytes,
         }],
         split: None,
     }
+}
+
+fn choose(
+    plans: Vec<Plan>,
+    devices: &[Device],
+    standard: bool,
+    state: &State,
+) -> Result<Option<Choice>> {
+    super::choose(plans, devices, standard, state, "fixture", &BTreeMap::new())
+}
+
+#[test]
+fn unknown_load_uses_cache_and_retries_only_after_room_improves() {
+    let mut device = gpu("CUDA0", "CUDA", FIRST, 700);
+    let plan = || Plan {
+        devices: vec![DeviceDemand::confirm_gpu(DeviceId("CUDA0".into()))],
+        split: None,
+    };
+    let mut state = State::default();
+    let attempt = |state: &State, gpu: &Device, rejected: &BTreeMap<String, u64>| {
+        super::choose(
+            vec![plan()],
+            std::slice::from_ref(gpu),
+            false,
+            state,
+            "fixture",
+            rejected,
+        )
+        .unwrap()
+    };
+    let empty = BTreeMap::new();
+    let first = attempt(&state, &device, &empty).unwrap();
+    assert_eq!(first.trials[0].predicted, None);
+    let rejected = [(FIRST.into(), first.trials[0].room)].into();
+    assert!(attempt(&state, &device, &rejected).is_none());
+    device.available_bytes = Some(701);
+    assert!(attempt(&state, &device, &rejected).is_some());
+
+    state.gpu_loads.insert(first.trials[0].key.clone(), 520);
+    assert!(attempt(&state, &device, &empty).is_none());
+    device.available_bytes = Some(730);
+    let next = attempt(&state, &device, &empty).unwrap();
+    assert_eq!(next.trials[0].predicted, Some(520));
+
+    device.driver = "Vulkan".into();
+    assert_eq!(
+        attempt(&state, &device, &empty).unwrap().trials[0].predicted,
+        None
+    );
 }
 
 #[test]

@@ -21,6 +21,15 @@ pub type Observe = dyn Fn(Observation<'_>) + Send + Sync;
 
 pub enum Observation<'a> {
     Allocated(&'a [DeviceDemand]),
+    GpuLoadChecked {
+        physical_id: &'a str,
+        predicted_bytes: Option<u64>,
+        observed_bytes: Option<u64>,
+        total_bytes: u64,
+        available_bytes: u64,
+        committed_bytes: u64,
+        admitted: bool,
+    },
     LoadFraction(f32),
     RunPercent(i32),
 }
@@ -197,9 +206,9 @@ pub struct Plan {
 
 pub struct DeviceDemand {
     pub device: DeviceId,
-    /// Total admission demand, including the known deferred GPU commitment.
-    pub bytes: u64,
-    /// Part of `bytes` that the native context will allocate later on this GPU.
+    /// Total known admission demand. `None` confirms actual GPU use after open.
+    pub bytes: Option<u64>,
+    /// Known GPU commitment after open, included in `bytes` when known.
     /// This commitment does not cap subsequent execution growth.
     pub deferred_bytes: u64,
 }
@@ -208,7 +217,15 @@ impl DeviceDemand {
     pub fn eager(device: DeviceId, bytes: u64) -> Self {
         Self {
             device,
-            bytes,
+            bytes: Some(bytes),
+            deferred_bytes: 0,
+        }
+    }
+
+    pub fn confirm_gpu(device: DeviceId) -> Self {
+        Self {
+            device,
+            bytes: None,
             deferred_bytes: 0,
         }
     }
@@ -218,7 +235,8 @@ impl DeviceDemand {
 /// The scheduler runs open on the same thread that will own the native context.
 /// Before returning, open must materialize the current plan's eager GPU
 /// allocations. The scheduler holds declared deferred commitments on the same
-/// lease. Current device facts account for subsequent execution growth.
+/// lease. Unknown GPU demand is checked against current device facts after open
+/// and before execute. Current device facts account for subsequent growth.
 pub trait Adapter: Send + Sync + 'static {
     fn description(&self) -> &Description;
     fn backend(&self) -> &'static str;

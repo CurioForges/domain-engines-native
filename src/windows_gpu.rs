@@ -21,6 +21,13 @@ use windows::{
     },
     core::PCWSTR,
 };
+#[cfg(feature = "audio-cpp")]
+use windows::{
+    Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+    },
+    core::Interface,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PciAddress(u8, u8, u8);
@@ -219,6 +226,21 @@ impl Query {
 pub(crate) struct Facts(RefCell<Option<Query>>);
 
 impl Facts {
+    #[cfg(feature = "audio-cpp")]
+    pub(crate) fn process_bytes(&self, physical_id: &str) -> Option<u64> {
+        let pci = PciAddress::parse(physical_id)?;
+        let mut query = self.0.borrow_mut();
+        if query.is_none() {
+            *query = Some(Query::open().ok()?);
+        }
+        let entry = query.as_ref()?.adapters.get(&pci)?.as_ref()?;
+        let adapter: IDXGIAdapter3 = entry.adapter.cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()?;
+        Some(info.CurrentUsage)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<BTreeMap<PciAddress, Memory>> {
         let mut query = self.0.borrow_mut();
         if query.is_none() {

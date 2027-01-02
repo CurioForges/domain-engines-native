@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 const MODEL: &str = "htdemucs/955717e8-q8_0";
 const CAPABILITY: &str = "audio-separation";
 const SINGLE: &str = "engines.inference-ordinary-single";
+const LOAD_CHECK: &str = "Native GPU load checked ";
 
 abi::callback!(separated, |_, reply| {
     record(|state| state.separation = Some(reply));
     Ok(None)
 });
 
-pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str) -> Value {
+pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str, mode: Option<&str>) -> Value {
     let directory = ok(abi::registry(
         scope,
         "QueryHandlers",
@@ -48,6 +49,16 @@ pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str) -> Value {
     let mono_file = publish(scope, "htdemucs-mono.wav", &fs::read(mono_path).unwrap());
     let stereo = json!({"capability":CAPABILITY,"input":{"audio":stereo_file}});
     let mono = json!({"capability":CAPABILITY,"input":{"audio":mono_file}});
+    match mode {
+        Some("pressure") => return rejected_load(scope, mono),
+        Some("parallel") => return parallel(scope, stereo, mono),
+        Some("non_resource_error") => {
+            let result = infer(scope, SINGLE, MODEL, mono);
+            asset_error(result.clone(), "asset_execution_failed");
+            return result;
+        }
+        _ => {}
+    }
     for (route, session, consumer) in [
         (
             "engines.inference-ordinary-stream",
@@ -99,7 +110,7 @@ pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str) -> Value {
     .unwrap());
     let stereo_ms = started.elapsed().as_millis();
     let stereo_stems = inspect_outputs(&first["data"], 2);
-    resource_logs(scope, first["message_id"].as_str().unwrap());
+    let first_check = resource_logs(scope, first["message_id"].as_str().unwrap());
 
     record(|state| {
         state.receipts.clear();
@@ -160,7 +171,21 @@ pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str) -> Value {
         state.separation.clone()
     }));
     let mono_ms = started.elapsed().as_millis();
-    resource_logs(scope, &active_id);
+    let second_check = resource_logs(scope, &active_id);
+    if let (Some(first), Some(second)) = (&first_check, &second_check) {
+        assert_eq!(first["admitted"], true);
+        assert_eq!(second["admitted"], true);
+        assert!(first["predicted_bytes"].is_null());
+        if first["physical_id"] == second["physical_id"] {
+            assert!(
+                first["observed_bytes"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0),
+                "{first}"
+            );
+            assert_eq!(second["predicted_bytes"], first["observed_bytes"]);
+        }
+    }
     let mono_stems = inspect_outputs(&second["data"], 1);
     assert_ne!(first["message_id"], second["message_id"]);
     assert_ne!(
@@ -170,8 +195,118 @@ pub(super) fn verify(scope: u64, stereo_path: &str, mono_path: &str) -> Value {
     json!({
         "registered":rows.len(), "stereo":{"message_id":first["message_id"],"elapsed_ms":stereo_ms,"stems":stereo_stems},
         "mono":{"message_id":active_id,"elapsed_ms":mono_ms,"stems":mono_stems},
-        "queued_cancelled":queued_id,"active_operation":active,"active_cancellation":false
+        "queued_cancelled":queued_id,"active_operation":active,"active_cancellation":false,
+        "gpu_checks":[first_check, second_check]
     })
+}
+
+fn begin_separation(scope: u64, input: Value, finished: abi::Callback) {
+    ok(abi::begin(
+        scope,
+        SINGLE,
+        "Infer",
+        Some(&json!({
+            "params":{"model":MODEL},"data":input,"timeout_ms":60000
+        })),
+        None,
+        Some(finished),
+    )
+    .unwrap());
+}
+
+fn rejected_load(scope: u64, mono: Value) -> Value {
+    record(|state| {
+        state.receipts.clear();
+        state.done = None;
+    });
+    begin_separation(scope, mono, done);
+    let id = sent_ids(1).remove(0);
+    let observation = wait(|state| {
+        state
+            .logs
+            .iter()
+            .find(|row| gpu_check(row).is_some() && row["causal"]["message_id"] == id)
+            .cloned()
+    });
+    let facts = gpu_check(&observation).unwrap();
+    assert_eq!(facts["admitted"], false, "{facts}");
+    // Keep the pressure in place across more than one dispatcher refresh.
+    thread::sleep(Duration::from_millis(650));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cancellation(scope, &id) {
+        assert!(
+            Instant::now() < deadline,
+            "unadmitted load did not return to the queue: {observation}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    let reply = wait(|state| state.done.clone());
+    asset_error(reply, "queued_cancelled");
+    assert!(!cancellation(scope, &id));
+    let checks = resource_history(scope, &id);
+    assert_eq!(
+        checks.iter().filter(|row| gpu_check(row).is_some()).count(),
+        1
+    );
+    assert!(
+        checks
+            .iter()
+            .all(|row| row["message"] != "Native engine resources allocated")
+    );
+    json!({"queued_cancelled":id,"gpu_check":facts})
+}
+
+fn parallel(scope: u64, stereo: Value, mono: Value) -> Value {
+    record(|state| {
+        state.receipts.clear();
+        state.done = None;
+        state.separation = None;
+    });
+    begin_separation(scope, stereo, separated);
+    begin_separation(scope, mono, done);
+    let first = ok(wait_for(Duration::from_secs(65), |state| {
+        state.separation.clone()
+    }));
+    let second = ok(wait_for(Duration::from_secs(65), |state| {
+        state.done.clone()
+    }));
+    let first_id = first["message_id"].as_str().unwrap();
+    let second_id = second["message_id"].as_str().unwrap();
+    let order = wait(|state| {
+        let rows: Vec<_> = state
+            .logs
+            .iter()
+            .filter(|row| {
+                (row["causal"]["message_id"] == first_id
+                    || row["causal"]["message_id"] == second_id)
+                    && matches!(
+                        row["message"].as_str(),
+                        Some("Native engine resources allocated" | "Native engine request settled")
+                    )
+            })
+            .cloned()
+            .collect();
+        (rows.len() == 4).then_some(rows)
+    });
+    assert!(
+        order[..2]
+            .iter()
+            .all(|log| log["message"] == "Native engine resources allocated"),
+        "{order:?}"
+    );
+    let checks = [
+        resource_logs(scope, first_id).unwrap(),
+        resource_logs(scope, second_id).unwrap(),
+    ];
+    assert_eq!(checks[0]["physical_id"], checks[1]["physical_id"]);
+    assert!(checks.iter().all(|check| check["admitted"] == true));
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["predicted_bytes"].is_null())
+    );
+    json!({"gpu_checks":checks,
+        "order":order,"stereo":inspect_outputs(&first["data"],2),"mono":inspect_outputs(&second["data"],1)})
 }
 
 fn sent_ids(count: usize) -> Vec<String> {
@@ -186,27 +321,34 @@ fn sent_ids(count: usize) -> Vec<String> {
     })
 }
 
-fn resource_logs(scope: u64, id: &str) {
+fn resource_history(scope: u64, id: &str) -> Vec<Value> {
     let history = ok(abi::logger(
         scope,
         "QueryLogs",
         Some(&json!({"params":{"message_id":id,"limit":100}})),
     )
     .unwrap());
-    let logs = history["logs"].as_array().unwrap();
+    history["logs"].as_array().unwrap().clone()
+}
+
+fn resource_logs(scope: u64, id: &str) -> Option<Value> {
+    let logs = resource_history(scope, id);
     for message in [
         "Native engine resources allocated",
         "Native engine request settled",
     ] {
-        assert!(
-            logs.iter().any(|log| log["message"] == message),
-            "{history}"
-        );
+        assert!(logs.iter().any(|log| log["message"] == message), "{logs:?}");
     }
     assert!(
         logs.iter().all(|log| log["message"] != "Native inference"),
-        "{history}"
+        "{logs:?}"
     );
+    logs.iter().find_map(gpu_check)
+}
+
+fn gpu_check(log: &Value) -> Option<Value> {
+    let payload = log["message"].as_str()?.strip_prefix(LOAD_CHECK)?;
+    Some(serde_json::from_str(payload).expect("native GPU admission facts"))
 }
 
 fn inspect_outputs(data: &Value, channels: u16) -> Vec<Value> {

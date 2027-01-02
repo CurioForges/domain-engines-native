@@ -571,7 +571,10 @@ abi::callback!(exercise, |scope, value: Value| {
     let waveform = value["data"]["waveform"].as_str().unwrap();
     #[cfg(feature = "audio-cpp")]
     if let Some(mono) = value["data"]["htdemucs_mono_waveform"].as_str() {
-        return Ok(Some(abi::ok(&htdemucs::verify(scope, waveform, mono))?));
+        let mode = value["data"]["htdemucs_test"].as_str();
+        return Ok(Some(abi::ok(&htdemucs::verify(
+            scope, waveform, mono, mode,
+        ))?));
     }
     let result = match (
         value["data"]["mandarin_waveform"].as_str(),
@@ -591,7 +594,7 @@ fn main() -> Result<(), abi::Error> {
         handle,
         &json!({"name":"verify","purpose":"Run requested real Kernel acceptance",
         "version":1,"messages":[{"message_type":"Verify","params_schema":{"const":{}},
-        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
+        "data_schema":{"type":"object","required":["waveform"],"properties":{"waveform":{"type":"string"},"mandarin_waveform":{"type":"string"},"stop_waveform":{"type":"string"},"htdemucs_mono_waveform":{"type":"string"},"htdemucs_test":{"enum":["pressure","non_resource_error","parallel"]}},"dependentRequired":{"mandarin_waveform":["stop_waveform"],"stop_waveform":["mandarin_waveform"]}},
         "result_schema":{"type":"object"},"example":{"params":{},"data":{"waveform":"/fixtures/jfk.wav"},"result":{}}}]}),
         Some(exercise),
     )?);
