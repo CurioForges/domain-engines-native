@@ -2,6 +2,8 @@
 
 实现及验收探针提交 `919f0f63dd419c09ca029b2f9e7197d0fe35ee85`，主干基线 `e4f0794eddbf5c19f326b102ce6e67c3e9bc0f11`，交付分支 `feat/issue-13-htdemucs`。 [工单 #13](https://github.com/CurioForges/domain-engines-native/issues/13) · [草稿 PR #29](https://github.com/CurioForges/domain-engines-native/pull/29)
 
+最新准入实现和 Windows 复验见文末的 [显存承诺与弹性准入](#1248-与-124957-显存承诺与弹性准入)。前两轮的 CPU 验收及 GPU 原生证据保留在各轮记录中。
+
 ## 权重与许可证
 
 `htdemucs/955717e8-q8_0` 对应 Facebook Research Demucs v4 的四轨 HTDemucs 原始检查点 `955717e8-8726e21a.th`。使用 audio.cpp 官方 GGUF 仓库固定提交 `0dc9c9307387635eb7731ae879671026c6994824` 中的 `HTDemucs-GGUF/htdemucs-q8_0.gguf`。文件大小 61,940,768 字节，实测 SHA-256 为 `b0f532ac6e5f373aeb11fa0df73253251e133832d9c8b9942dc58f50bc5b4388`，与该仓库的 LFS 摘要一致。固定版音频后端清单和 GGUF 内嵌包都包含 `955717e8`。原始检查点为 MIT，允许使用、修改及再分发，分发时保留版权及许可声明。audio.cpp v0.9.9（`488cdc6f4b2e16ce01f000c5d93e717e70c0ff76`）本身采用 Apache-2.0，加载的原生 C ABI 为 `0.7.0`。本分支未加入权重文件或第三方运行库。 [原始检查点记录](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt) · [Demucs MIT 许可](https://github.com/facebookresearch/demucs/blob/main/LICENSE) · [固定 GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/blob/0dc9c9307387635eb7731ae879671026c6994824/HTDemucs-GGUF/htdemucs-q8_0.gguf) · [固定 backend 模型清单](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/model_specs/htdemucs.json) · [audio.cpp 许可](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/LICENSE)
@@ -179,3 +181,53 @@ $env:GGML_VK_MEMORY_LOGGER = '1'
 若原生侧只能在开始执行后揭示精确需求，需要由原生分配边界提供分配前的可阻塞请求，再由 #4 明确定义运行中再次准入，复用现有逐卡 WDDM 事实和原有 80% 规则。CUDA 轨迹显示分配发生在首个 kernel 之后，即使在 `run` 前加一次准入也不足以实现此路径。此方案涉及运行通知、等待及释放语义，须经业主确认。
 
 本轮只提交技术证据和最小设计。CPU 普通单次继续采用上一轮独立 Kernel 验收结果。未启用 CUDA/Vulkan 的 Kernel 调度，未执行 GPU C4 和单卡并发准入验收。没有改变引擎调度、公开 handler 或生产配置。
+
+## 12:48 与 12:49:57 显存承诺与弹性准入
+
+本轮实现提交 `83daf13a3d63409ca3a01aec731716e51f8ba003`，基于调查报告提交 `f42cf62da802300af3613381be11b8901246c049`。以下规则以最后一次业主确认的适用范围为准。 [#4 准入预留定案](https://github.com/CurioForges/domain-engines-native/issues/4#issuecomment-8299169933) · [#13 弹性增长补充定案](https://github.com/CurioForges/domain-engines-native/issues/13#issuecomment-8299194958)
+
+`DeviceDemand.bytes` 表示当前准入阶段的总需求，`deferred_bytes` 是其中明确承诺稍后分配的 GPU 部分。原生装载成功后，现有 Lease 在释放串行分配门前将承诺按物理 PCI 身份计入共享调度状态。候选准入使用新任务总需求、WDDM 当前实际占用和同卡有效承诺。通用任务按逐卡 80% 比较，并按扣除承诺后的可用量排序。标准任务按实际可用量扣除承诺后比较，同时保留每卡一个标准槽。
+
+现有后端没有提供可逐 Lease 归因的兑现通知。实现完整持有该项承诺，随原生上下文释放后退租。失败前未建立的承诺无需回收，已建立的承诺沿普通调用、执行失败、关闭会话和停止后的原生资源回收路径退回。WDDM 仍是物理容量和实际占用的权威，每次后续准入读取当前值。已运行任务的自然增长不会触发停止。队列、优先级、同级 FIFO、排队取消、会话和 29 项公开入口沿用原契约。 [资源计划及实现](../src/assets.rs) · [准入与租用](../src/assets/scheduler.rs)
+
+### HTDemucs 的本轮设备范围
+
+HTDemucs CUDA/Vulkan 的原生四轨能力已经实测。此版本 GPU 会话构造用后端实际分配权重缓冲、常量和固定图。源码传入的 1 GiB、128 MiB 和 768 MiB 数值属于主机 GGML 上下文容量，设备缓冲随后由所选后端分配。GGML 的图张量尺寸测量接口需要已经构建的 `ggml_cgraph`。官方 audio.cpp C ABI 只公开已创建会话的设备信息、执行准备和运行，未公开在创建前为该 HTDemucs 配置获取当前阶段初始 GPU 总需求的入口。早期 WDDM 和原生日志中的观察值保留为实测证据，未写入资产资源计划。 [权重缓冲创建](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/include/engine/framework/core/backend_weight_store.h#L37-L57) · [固定图构造](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/src/models/demucs/pipeline.cpp#L1436-L1466) · [公开 C ABI](https://github.com/0xShug0/audio.cpp/blob/488cdc6f4b2e16ce01f000c5d93e717e70c0ff76/include/audiocpp.h#L268-L315)
+
+因此本轮资产仍仅声明 CPU 普通单次。当前缺少的是可靠的 GPU 初始准入需求。执行期后续自然增长没有设置固定上限。将来如果原生接口能独立提供初始设备需求和已知承诺值，就可用同一调度入口准入。固定版也没有可控的额外 GPU 分配阶段接口，本轮无需新增阶段队列或后台监视。
+
+### Windows 复验与证据
+
+继续使用 Windows 11 x64 `26300.10251`、双 RTX 2000 Ada、驱动 `621.47`、Rust `1.97.1` 和未改动的官方 Kernel `v0.1.1` 绑定。根库和 Kernel 域的 Clippy、格式检查、根库测试均通过。调度单元检查覆盖精确 80% 边界、标准槽、同 PCI 的 CUDA/Vulkan 承诺共用、候选排序、失败前后清理，以及在观测到 83% 实际占用时等待新增通用任务、保留正在运行的任务。原生验收命令如下。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo clippy --manifest-path kernel-domain/Cargo.toml --locked --offline --all-targets --features audio-cpp -- -D warnings
+cargo test --locked --offline --features audio-cpp
+$env:ATELIER_NATIVE_BUILD = (Resolve-Path target/native/cpu).Path
+$env:ATELIER_CLIENT = (Resolve-Path target/kernel-v0.1.1/atelier_client.dll).Path
+cargo build --manifest-path kernel-domain/Cargo.toml --locked --offline --release --features audio-cpp --all-targets
+$env:ATELIER_NATIVE_BUILD = (Resolve-Path target/native/accelerated).Path
+$env:ATELIER_TEST_GPU = '1'
+$env:ATELIER_TEST_QWEN = '1'
+cargo test --release --locked --offline --test windows_assets -- --ignored --nocapture
+$env:ATELIER_AUDIO_CPP_GPU_LIBS = (Resolve-Path target/audio-cpp-v0.9.9-vulkan/libs).Path
+$env:ATELIER_AUDIO_CPP_COMPARE_BUILTINS = '1'
+cargo test --release --locked --offline --features audio-cpp --test windows_audio_cpp_gpu -- --ignored --nocapture
+```
+
+- Windows 真实调度套件通过（1/1，6.34 s）。两个真实 llama.cpp 通用任务同时在 `0000:01:00.0` 持有独立上下文。测试资产声明承诺 `134,217,728` 字节，取自测试使用的独立 Whisper 压力前后差值，用于覆盖队列边界。两上下文持有时，WDDM 报告可用 `16,791,588,864`，扣除承诺后为 `16,657,371,136`，低于第三个任务所需分界 `16,739,164,160`。第三个任务排队且可取消，两个已准入任务的排队取消均返回 `false`。释放第二个上下文后 WDDM 可用 `16,795,783,168`，第一份承诺仍让后续任务等待。第一份 Lease 释放后后续请求成功。另一次普通请求在实际取得原生上下文后返回输入错误，后续大需求仍成功，确认错误路径退租。现有标准优先、标准和通用双向共存、每卡单槽、跨卡、停止、会话关闭及回收回归均通过。
+- Windows Vulkan/CUDA 物理身份回归通过（1/1，1.86 s）。实际 Vulkan1/Vulkan2 对应 CUDA 后端的 `0000:06:00.0`、`0000:01:00.0`，均读到物理容量 `16,899,899,392` 字节。使用模块一既有 VAD fixture 验证实际设备放置和释放。Intel 核显没有可确认的专用显存事实，仍为 `ReportedOnly`。
+- 按前文复验命令在 `G:\Development\Engine13-HTDemucs-9ad0d8fc` 新建独立 WinFsp 实例，使用本轮 CPU 构建。外层正式回执 `msg_1798865852902_762c3c145b864e0c9294884c3dce5cd5_00000000000000000012`，状态 `completed`。29 项入口、单双声道各四轨正式 C4、实际 WAV 元数据和排队取消 `msg_1798865860916_762c3c145b864e0c9294884c3dce5cd5_00000000000000000042` 均通过。两次普通调用耗时 7.884 s 和 8.224 s，仅作记录。进程私有内存峰值 `2,945,110,016` 字节，最后读到 `12,746,752` 字节。两域已退出，独立实例管理列表为空。
+
+| 完整证据 | SHA-256 |
+| --- | --- |
+| `target/issue-13-admission-final-checks.log` | `cf121b994052979f16109b3cf6b5a4e8885630957171ee557ba116b39a0c4a6b` |
+| `target/issue-13-admission-final-windows-gpu.log` | `ae79fdf6ca545c1b18800a09f1e0c82a6466ba4d85859f11584c9888ae78435e` |
+| `target/issue-13-admission-cross-backend.log` | `a7d62d1796401744202143e9eb1baed8363d56dbb8e8738bfd01649d868fc8f0` |
+| 独立实例 `probe.log` | `38297baaf58f517ffd696170b0f17250ce0a7c765d509ece895ca7c70c56f820` |
+| 独立实例 `engine-memory.csv` | `9f80d46d9b77222390f23fa05c9474ea03edc5c91dd14526d32ca2c355e74115` |
+| 独立实例 `handlers.json` | `957ac992088cfa9e693f46b6ae571ffaa11c5e2ce13dbc6c16e6ca5e580bc2d8` |
+
+未执行 HTDemucs GPU 的 Kernel C4 四轨及该资产的 GPU 并发验收。同卡准入测试使用真实 llama.cpp 上下文和显式的测试承诺。未验证可归因的部分兑现或原生运行中二次准入。无合并、发布或生产切换。
