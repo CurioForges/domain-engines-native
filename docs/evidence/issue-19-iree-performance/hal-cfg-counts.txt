@@ -1,0 +1,2 @@
+async body CFG expansion only {'hal.device.queue.execute': 4717, 'hal.command_buffer.dispatch': 44764, 'hal.command_buffer.execution_barrier': 63612, 'hal.command_buffer.copy_buffer': 18848}
+logical device copy lengths x counts {512: 14136, 301568: 4712} total bytes 1428226048

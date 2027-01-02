@@ -1,0 +1,8 @@
+stage,ms
+instance_init,0.0521
+device_create,0.0566
+archive_read,3.9726
+bytecode_module,0.1037
+session_create,0.0432
+module_append,0.1863
+unload,0.361500

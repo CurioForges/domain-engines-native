@@ -1,0 +1,2 @@
+cpu static dispatch sites 109 loop dispatch sites [9, 10, 9, 10, 9, 10, 9, 10] loop trip count 589 predicted dispatches per inference 44797
+vulkan static dispatch sites 109 loop dispatch sites [9, 10, 9, 10, 9, 10, 9, 10] loop trip count 589 predicted dispatches per inference 44797
