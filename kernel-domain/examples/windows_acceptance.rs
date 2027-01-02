@@ -10,6 +10,9 @@ mod indextts;
 #[cfg(feature = "audio-cpp")]
 #[path = "support/mossformer.rs"]
 mod mossformer;
+#[cfg(feature = "audio-cpp")]
+#[path = "support/nemotron.rs"]
+mod nemotron;
 #[path = "support/overlap.rs"]
 mod overlap;
 #[path = "support/whisper_large_v3.rs"]
@@ -647,6 +650,10 @@ fn native_log_acceptance(scope: u64, waveform: &str, stereo: &str) -> Value {
 }
 
 abi::callback!(exercise, |scope, value: Value| {
+    #[cfg(feature = "audio-cpp")]
+    if value["data"]["nemotron_manifest"].is_string() {
+        return Ok(Some(abi::ok(&nemotron::verify(scope, &value["data"]))?));
+    }
     if value["data"]["overlap_manifest"].is_string() {
         return Ok(Some(abi::ok(&overlap::verify(scope, &value["data"]))?));
     }

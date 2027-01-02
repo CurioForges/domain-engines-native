@@ -2,8 +2,8 @@
 mod output;
 
 pub use output::{
-    Audio, NativeResult, OutputArtifact, ResultView, Segment, StreamAudio, StreamEvent,
-    VoiceActivity,
+    Audio, NativeResult, OutputArtifact, ResultView, Segment, SpeakerTurn, StreamAudio,
+    StreamEvent, VoiceActivity,
 };
 
 use crate::{
