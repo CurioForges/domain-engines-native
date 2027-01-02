@@ -107,4 +107,3 @@ iree-run-module --device=cuda://GPU-9c9b45a9-0e6a-42db-75e0-b55e13fe6a41 --modul
 | 20s | 9.933s | 3.41e-5 | 0 |
 
 20 秒峰值 IREE allocator DEVICE_LOCAL 1,560,516,488 字节（此为后端 allocator 统计，不作 Windows 权威显存数据）；所有调用完成后两张物理 GPU 占用恢复 101/89 MiB、利用率 0%。本轮没有新的 NV 驱动事件，未重启/切换生产实例。原始 NPY、CLI 日志及编译失败日志保留于本机隔离证据目录。当前仅证明 CUDA graph + IREE 原生工具接口可实际执行，不代表正式引擎域已支持 CUDA（构建、物理设备权威资源事实与准入仍是 #43 共享后端职责）。不通过在 SHAS 资产内部另建 CUDA 资源管理来规避。
-
